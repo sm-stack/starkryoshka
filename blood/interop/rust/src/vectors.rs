@@ -20,10 +20,7 @@ use starkryoshka_transcript::{
 pub struct Rng(pub u64);
 impl Rng {
     pub fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        crate::entropy::split_mix(&mut self.0)
     }
     pub fn fp(&mut self) -> Fp {
         let x = self.next();
@@ -102,6 +99,7 @@ pub fn run() {
     transcripts();
     merkle();
     crate::leanvm::run();
+    crate::client_proofs::vectors();
 }
 
 fn statement() {

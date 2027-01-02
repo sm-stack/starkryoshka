@@ -1,0 +1,264 @@
+/// Indexed circuits: a verifier needs only a short key instead of the circuit. The key commits to the circuit's
+/// equations, and a proof opens that commitment together with the masked table.
+namespace gkr_keccak
+
+const DOMAIN_INDEXED: u64 = 0x4c45_414e_0000_0008
+
+/// Trusted public parameters. Keep these independently of the proof.
+@derive(Eq, Show)
+pub struct BlueprintVk<R> {
+    /// Kept so that a decoded key can be checked against its other fields.
+    priv program: [u8; 40]
+    priv key: [u8; 40]
+    priv root: R
+    priv log_batch: u64
+    priv extra: u64
+    priv public: u64
+    priv index_n: u64
+}
+
+/// A fresh masked proof with a single paired opening of both commitments.
+pub struct SuccinctProof<R> {
+    /// The two reductions share this transcript.
+    pub proof: Proof<R>
+}
+
+/// Domain-separated SHAKE256-320 commitment to the program, shape and index root.
+pub fn BlueprintVk.commitment<R>(vk: BlueprintVk<R>) -> [u8; 40] { vk.key }
+
+/// Public WHIR root, fixed across proofs.
+pub fn BlueprintVk.index_root<R: std.Copy>(vk: BlueprintVk<R>) -> R { vk.root }
+
+/// Logarithm of the logical public table size before embedding.
+pub fn BlueprintVk.index_n<R>(vk: BlueprintVk<R>) -> u64 { vk.index_n }
+
+/// Number of public words bound by the indexed program.
+pub fn BlueprintVk.public_count<R>(vk: BlueprintVk<R>) -> u64 { vk.public }
+
+/// Common WHIR dimension. Reserve at least one disjoint selector bit.
+pub fn BlueprintVk.committed_n<R>(vk: BlueprintVk<R>) -> u64 {
+    std.num.max(committed_log(1u64 << vk.log_batch), vk.index_n + 1)
+}
+
+/// Fixed metadata absorbed after the key.
+pub fn BlueprintVk.header<R>(vk: BlueprintVk<R>) -> leanvm_verifier.E {
+    leanvm_verifier.E.new(vk.public, vk.committed_n(), vk.index_n)
+}
+
+/// Reconstruct a trusted key from public parameters. Compare the resulting commitment against the independently pinned
+/// one before verification. Fails on unsupported shapes.
+pub fn BlueprintVk.from_parts<H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R>(
+    program: [u8; 40], move root: R, batch: u64, extra: u64, public: u64, index_n: u64,
+) -> BlueprintVk<R> fails { leanvm_verifier.VerifierError } {
+    let sized = batch >= 64 && batch <= 1u64 << MAX_LOG_BATCH && batch & (batch - 1) == 0
+    require(sized && extra <= batch && public <= 32 * batch && index_n >= 16 && index_n <= 26, .InvalidCircuitShape)?
+    let data: Vec<u8> = b"binary-circuit/index/v2"
+    data.push_bytes(program)
+    for x in [leanpcs.HashSuite.log_inv_rate<H>(), batch, extra, public, index_n] { data.push_u64_le(x) }
+    data.push_bytes(leanvm_verifier.Duplex.encode<S>(root))
+    BlueprintVk { program, key: leanpcs.shake320(data), root: move root, log_batch: log2(batch), extra, public, index_n }
+}
+
+/// Reusable prover state tied to exactly one immutable program.
+pub struct BlueprintKey<R> {
+    /// Exactly one program.
+    priv program: Vec<Blueprint>
+    priv words: Vec<u64>
+    priv index: leanpcs.PublicTable<R>
+    priv vk: BlueprintVk<R>
+}
+
+/// Build the public wiring oracle once. Never include secret inputs here. Fails on unsupported index sizes.
+pub fn Blueprint.preprocess<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    move bp: Blueprint,
+) -> BlueprintKey<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator,
+} fails { leanvm_verifier.VerifierError } {
+    let words = encode_index(bp)?
+    let n = log2(words.len())
+    let index = leanpcs.PublicTable.new<H, S, R>(embed(words, std.num.max(bp.committed_n(), n + 1)))?
+    let vk = BlueprintVk.from_parts<H, S, R>(
+        bp.key, index.root(), bp.batch, bp.extra.len() / 21, bp.public_count, n)?
+    BlueprintKey { program: [move bp], words: move words, index: move index, vk: move vk }
+}
+
+/// The verifier retains only this object.
+pub fn BlueprintKey.vk<R: std.Copy>(k: BlueprintKey<R>) -> BlueprintVk<R> { k.vk.clone() }
+
+/// The circuit.
+pub fn BlueprintKey.program<R>(k: BlueprintKey<R>) -> view Blueprint from { k } { k.program[0] }
+
+/// Prove with fresh masks and reuse only the public oracle. Fails on invalid inputs, entropy failures and failed proof
+/// guards.
+pub fn BlueprintKey.prove_succinct<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    k: BlueprintKey<R>, inputs: Inputs, public: [u64],
+) -> SuccinctProof<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { ProverError } {
+    let seed = fresh_seed()?
+    prove_indexed<H, S, R>(k, inputs, public, seed)?
+}
+
+/// Never use a seed twice.
+priv fn prove_indexed<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    k: BlueprintKey<R>, inputs: Inputs, public: [u64], seed: [u8; 32],
+) -> SuccinctProof<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { ProverError } {
+    let .Some(batch) = circuit_batch(k.program[0], inputs, public) else { fail .Witness }
+    let traced = move batch
+    build_indexed<H, S, R>(k, public, move traced, seed) catch { e => fail .Protocol(e) }
+}
+
+priv fn build_indexed<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    k: BlueprintKey<R>, public: [u64], move batch: KeccakBatch, seed: [u8; 32],
+) -> SuccinctProof<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    let p = prepare<H, S, R>(move batch, seed, 32, circuit_triples(k.vk.log_batch), .Some(k.vk.committed_n()))?
+    let root = p.committed.root()
+    let out = reduce_indexed<H, S, R, Sender>(k.vk, public, root, Sender { stream: [] }, move p.tables, k.program, k.words)?
+    let config = leanpcs.schedule<H, S, R>(out.masked.point.len())?
+    require(config.folds[0] == 6 && config.fold_grind[0] == 0, .WhirShape)?
+    let opening = leanpcs.open_batched<H, S, R>(move p.committed, k.index, out.masked, out.index)?
+    require(batch_guard(out.masked.point, out.index.point, opening.view_), .MaskRank)?
+    SuccinctProof { proof: Proof { root, stream: move out.io.stream, opening: move opening.bytes } }
+}
+
+/// Check the program and index openings without loading the blueprint. Fails on incorrect statements, invalid
+/// reductions and proofs of another length.
+pub fn BlueprintVk.verify_succinct<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Eq,
+>(
+    vk: BlueprintVk<R>, public: [u64], proof: SuccinctProof<R>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let p = proof.proof
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        reduce_indexed<H, S, R, Reader>(vk, public, p.root, Reader { stream: p.stream.clone(), at: 0 }, Tables.none(), [], [])?
+    }
+    require(out.io.at == p.stream.len(), .ProofNotConsumed)?
+    let masked = recorded(move out.masked)
+    leanpcs.verify_batched<H, S, R>(masked, recorded(move out.index), p.opening)?
+}
+
+/// What an indexed reduction leaves: claims on both commitments, and both ends of its transcript.
+priv struct Indexed<C, R> { masked: leanpcs.PcsClaim<R>, index: leanpcs.PcsClaim<R>, io: C, tables: Tables }
+
+/// Only the prover has the `program` and its index `words`.
+priv fn reduce_indexed<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy, C: Channel,
+>(
+    vk: BlueprintVk<R>, public: [u64], root: R, move io: C, move tables: Tables, program: [Blueprint], words: [u64],
+) -> Indexed<C, R> needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    require(public.len() == vk.public, .PublicInputCount)?
+    let sponge = leanpcs.HashSuite.tagged<H>(DOMAIN_INDEXED, (1 << 32) | leanpcs.HashSuite.log_inv_rate<H>())
+    if leanvm_verifier.Trace.active() { leanvm_verifier.report(sponge.events(true)) }
+    for i in 0..5u64 { observe(mut sponge, leanvm_verifier.E.new(std.bytes.load_u64_le(vk.key, 8 * i), 0, 0)) }
+    observe(mut sponge, vk.header())
+    let pins: Vec<leanvm_verifier.E> = []
+    for word in public {
+        let x = leanvm_verifier.E.from_base(public_word(word))
+        observe(mut sponge, x)
+        pins.push(x)
+    }
+    note_root<S, R>(root)
+    observe_root(mut sponge, root)
+    let n = vk.log_batch + 6
+    let g = Game { io: move io, tables: move tables, sponge: move sponge, ledger: Ledger.new(true, n + 3) }
+    let ends = g.ends(n, vk.extra)?
+    let wired = g.index_wiring(vk, ends, pins, program, words)?
+    if vk.extra > 0 { ends.output = Claim { point: ends.output.point.clone(), lanes: [zero(); 32], value: zero(), delta: [] } }
+    let (claim, index) = (move wired.claim, move wired.index)
+    let masked = g.conclude(root, [move ends.output, move ends.input, move claim], circuit_triples(vk.log_batch))?
+    let (size, at) = (vk.committed_n(), masked.point.len() - 7)
+    insert_zeros(mut masked.point, at, size - masked.point.len())
+    extend_point(mut index.point, size)
+    Indexed { masked: move masked, index: move index, io: move g.io, tables: move g.tables }
+}
+
+/// The claims of a wiring sumcheck: about the table, and about the index.
+priv struct Bound<R> { claim: Claim, index: leanpcs.PcsClaim<R> }
+
+priv fn Game.index_wiring<C: Channel, S: leanvm_verifier.Duplex<R>, R: std.Copy>(
+    mut g: Game<C, S>, vk: BlueprintVk<R>, ends: Ends, public: [leanvm_verifier.E], program: [Blueprint], words: [u64],
+) -> Bound<R> needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let output = ends.output
+    let z_point = if vk.extra == 0 { g.draw(6) } else { output.point[..6].to_vec() }
+    let z = leanvm_verifier.eq_kernel(z_point)
+    let alpha = g.sample()
+    let pin = g.sample()
+    let scale = if vk.extra == 0 { zero() } else { g.sample() }
+    let (wires, literal): (Option<Wires>, [u64; 3]) = (.None, ZERO3)
+    for bp in program {
+        let (w, constant) = transpose_circuit(bp, [], leanvm_verifier.limbs_of(z), alpha.limbs(), .Some(pin.limbs()))
+        if vk.extra > 0 { add_outputs(bp, mut w, output, scale) }
+        wires = .Some(move w)
+        literal = constant
+    }
+    // Commit the constant term before sampling any wiring coordinates.
+    let constant = [leanvm_verifier.E.from_limbs(literal)]
+    g.send_public(mut constant[..])?
+    let pins = zero()
+    for down in 1..=public.len() { pins = pins.mul(alpha).add(public[public.len() - down]) }
+    let target = constant[0].add(pin.mul(pins))
+    if vk.extra > 0 {
+        target = target.add(scale.mul(output.value))
+        add_form(mut g.ledger.pending, output.delta, scale)
+    }
+    for i in 0..64u64 { z.push(leanvm_verifier.E.new(1u64 << i, 0, 0)) }
+    let wired = g.wire_sum(target, vk.log_batch + 6, move wires, z)?
+    let (point, width) = (wired.sc.point[..], if vk.log_batch >= 8 { 30u64 } else { 32 })
+    let v = g.masked(endpoint_offset(vk.log_batch), wired.lanes)?
+    let w: Vec<leanvm_verifier.E> = if wired.coefficients.len() > 0 { move wired.coefficients } else { Vec.filled(COEFFICIENTS, zero()) }
+    g.send_public(mut w)?
+    let beta = g.sample()
+    let mix = g.sample()
+    let ez = leanvm_verifier.eq_kernel(point[..6])
+    let (factor, slot, all_zero) = (dot(ez, z), point[6..], one())
+    for x in slot { all_zero = all_zero.mul(one().add(x)) }
+    // The bitness diagonal is a geometric series over the slot bits.
+    let (step, diagonal) = (alpha.pow(width), factor)
+    for r in slot {
+        diagonal = diagonal.mul(one().add(r).add(r.mul(step)))
+        step = step.square()
+    }
+    let (sparse, powers) = (w.clone(), leanvm_verifier.powers(alpha, 32))
+    for i in 0..width {
+        sparse[i] = sparse[i].add(powers[i].mul(diagonal))
+        sparse[32 + i] = sparse[32 + i].add(powers[i].mul(diagonal))
+    }
+    if vk.extra > 0 {
+        let k = scale.mul(factor).mul(leanvm_verifier.eq_eval(slot, output.point[6..])?)
+        for i in 0..4u64 { sparse[26 + i] = sparse[26 + i].add(k.mul(output.lanes[i])) }
+    }
+    let weights = leanvm_verifier.powers(beta, COEFFICIENTS)
+    let claim = all_zero.mul(dot(sparse, weights).add(mix.mul(constant[0])))
+    let byte = all_zero.mul(leanvm_verifier.eq_eval(point[..3], z_point[..3])?)
+    let coeff = [zero(); 12]
+    coeff[KIND_WORD] = all_zero.mul(factor)
+    coeff[KIND_ZERO] = all_zero.mul(ez[0])
+    coeff[KIND_LAST] = all_zero.mul(ez[63])
+    coeff[KIND_SHIFT] = all_zero.mul(dot(ez, z[1..64]))
+    coeff[KIND_PUBLIC] = all_zero.mul(pin).mul(dot(ez, z[64..]))
+    coeff[KIND_EXTRACT] = all_zero
+    coeff[KIND_SINGLE] = all_zero
+    coeff[KIND_BYTE] = byte
+    coeff[KIND_LITERAL] = mix
+    coeff[KIND_OUTPUT] = all_zero.mul(scale).mul(factor)
+    coeff[KIND_PAIR] = byte.mul(one().add(point[3]).add(z_point[3]))
+    coeff[KIND_SWAPPED] = byte.mul(point[3].add(z_point[3]))
+    let factors = Factors.new(alpha, beta, slot, output.point[6..], ends.lanes, point[..6], z_point, coeff)
+    let index = g.index_sum(factors, words, vk.index_n, claim, vk.root)?
+    Bound { claim: g.close_wires(width, point, wired.sc.claim, v, w), index: move index }
+}

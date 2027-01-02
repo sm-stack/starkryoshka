@@ -2,9 +2,10 @@
 //! `interop/exchange.blood` has the same two halves. A record is a line `kind field field ...` with
 //! every field in hexadecimal and `-` for an empty one.
 use crate::{
-    leanvm,
+    client_proofs, leanvm,
     vectors::{Rng, encode, hex},
 };
+use rayon::prelude::*;
 use starkryoshka_field::{Ef, Element, Fp};
 use starkryoshka_merkle::{
     FRONTIER_DEPTH, MerkleMultiProof, MerkleTree, MerkleVerifier, ScratchNode,
@@ -159,34 +160,43 @@ fn ground<S: Suite>(kind: &str, bits: u32, base: S::Digest, show: impl Fn(S::Dig
 
 /// Check the records on standard input, and that no tampered copy passes.
 pub fn verify() {
-    let (mut records, mut tampered) = (0, 0);
-    for line in std::io::stdin().lines() {
-        let line = line.unwrap();
-        let mut parts = line.split(' ');
-        let kind = parts.next().unwrap();
-        let fields: Vec<Vec<u8>> = parts.map(unhex).collect();
-        if !holds(kind, &fields) {
-            eprintln!("rejected record {records}: {kind}");
+    let text = std::io::read_to_string(std::io::stdin()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let tampered: Vec<Result<usize, String>> = lines.par_iter().map(|line| checked(line)).collect();
+    for (i, result) in tampered.iter().enumerate() {
+        if let Err(e) = result {
+            eprintln!("record {i}: {e}");
             std::process::exit(1);
         }
-        records += 1;
-        // A verifier fixes the difficulty, so a nonce says nothing about that field.
-        for field in usize::from(kind.starts_with("grind"))..fields.len() {
-            for copy in changed(&fields[field]) {
-                let mut fields = fields.clone();
-                fields[field] = copy;
-                if holds(kind, &fields) {
-                    eprintln!(
-                        "accepted tampered field {field} of record {}: {kind}",
-                        records - 1
-                    );
-                    std::process::exit(1);
-                }
-                tampered += 1;
-            }
-        }
     }
-    println!("verified {records} records, rejected {tampered} tampered copies");
+    let tampered: usize = tampered.into_iter().flatten().sum();
+    println!(
+        "verified {} records, rejected {tampered} tampered copies",
+        lines.len()
+    );
+}
+
+/// The number of tampered copies of a good record.
+fn checked(line: &str) -> Result<usize, String> {
+    let mut parts = line.split(' ');
+    let kind = parts.next().unwrap();
+    let fields: Vec<Vec<u8>> = parts.map(unhex).collect();
+    if !holds(kind, &fields) {
+        return Err(format!("rejected {kind}"));
+    }
+    // A verifier fixes the difficulty, so a nonce says nothing about that field.
+    let copies: Vec<(usize, Vec<u8>)> = (usize::from(kind.starts_with("grind"))..fields.len())
+        .flat_map(|field| changed(&fields[field]).into_iter().map(move |c| (field, c)))
+        .collect();
+    copies.par_iter().try_for_each(|(field, copy)| {
+        let mut fields = fields.clone();
+        fields[*field].clone_from(copy);
+        if holds(kind, &fields) {
+            return Err(format!("accepted tampered field {field} of {kind}"));
+        }
+        Ok(())
+    })?;
+    Ok(copies.len())
 }
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -233,7 +243,7 @@ fn holds(kind: &str, fields: &[Vec<u8>]) -> bool {
         ("grind.stage_a", &[bits, base, nonce, state]) => lanes(base)
             .zip(lanes(state))
             .and_then(|(b, s)| works::<Poseidon2>(bits, b, nonce, s)),
-        _ => leanvm::holds(kind, fields),
+        _ => leanvm::holds(kind, fields).or_else(|| client_proofs::holds(kind, fields)),
     }
     .unwrap_or(false)
 }

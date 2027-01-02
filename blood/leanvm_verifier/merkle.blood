@@ -77,14 +77,24 @@ pub fn Merkle.root<R: std.Clone>(m: Merkle<R>) -> R { m.levels[m.levels.len() - 
 /// level first, ascending.
 pub fn Merkle.siblings<S: Duplex<R>, R: std.Copy>(m: Merkle<R>, move positions: Vec<u64>, mut back: Vec<u8>) {
     for level in 0..m.levels.len() - 1 {
-        for k in 0..positions.len() {
-            let sibling = positions[k] ^ 1
-            let given = (k > 0 && positions[k - 1] == sibling) || (k + 1 < positions.len() && positions[k + 1] == sibling)
-            if !given { push_reversed(mut back, Duplex.encode<S>(m.levels[level][sibling])) }
-        }
-        for k in 0..positions.len() { positions[k] >>= 1 }
-        positions.dedup()
+        missing_siblings<S, R>(m.levels[level], positions, mut back)
+        climb(mut positions)
     }
+}
+
+/// The siblings of one level.
+priv fn missing_siblings<S: Duplex<R>, R: std.Copy>(level: [R], positions: [u64], mut back: Vec<u8>) {
+    for k in 0..positions.len() {
+        let sibling = positions[k] ^ 1
+        let given = (k > 0 && positions[k - 1] == sibling) || (k + 1 < positions.len() && positions[k + 1] == sibling)
+        if !given { push_reversed(mut back, Duplex.encode<S>(level[sibling])) }
+    }
+}
+
+/// The distinct parents of sorted positions.
+priv fn climb(mut positions: Vec<u64>) {
+    for k in 0..positions.len() { positions[k] >>= 1 }
+    positions.dedup()
 }
 
 priv fn push_reversed(mut back: Vec<u8>, bytes: [u8]) {

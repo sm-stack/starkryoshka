@@ -17,7 +17,7 @@ const ROUND_CONSTANTS: [u64; 24] = [
 priv fn chi(a: u64, b: u64, c: u64) -> u64 { a ^ (~b & c) }
 
 /// Apply Keccak-f[1600] to one 25-lane state held completely in 64-bit registers.
-priv fn keccak_f1600(mut s: [u64; 25]) {
+pub fn keccak_f1600(mut s: [u64; 25]) {
     let a00 = s[0]
     let a01 = s[1]
     let a02 = s[2]

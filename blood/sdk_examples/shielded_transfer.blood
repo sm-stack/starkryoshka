@@ -1,0 +1,43 @@
+/// Spend one synthetic 100-unit note into two commitments and a public fee.
+namespace sdk_examples.shielded_transfer
+
+priv fn note(owner: [u64; 4], amount: u64, salt: [u64; 4]) -> [u64; 4] {
+    sdk.common.keccak(sdk.common.joined([sdk.common.words(b"note/v1_")[..], owner[..], [amount][..], salt[..]]))
+}
+
+/// Fails if any step does.
+pub fn run() needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let circuit = gkr_keccak.shielded_spend(32, .Keccak256)?
+    let (secret, salt): ([u64; 4], [u64; 4]) = ([42; 4], [17; 4])
+    let owner = sdk.common.keccak(sdk.common.joined([sdk.common.words(b"owner/v1")[..], secret[..]]))
+    let root = note(owner, 100, salt)
+    let nullifier = sdk.common.keccak(sdk.common.joined([sdk.common.words(b"null/v1_")[..], secret[..], root[..]]))
+    let private = gkr_keccak.Inputs {
+        words: sdk.common.joined([secret[..], [100u64][..], salt[..]]), bits: Vec.filled(32, false),
+    }
+    for level in 1..=32u64 {
+        let sibling = [level; 4]
+        private.words.append_copy(sibling[..].to_vec())
+        root = sdk.common.keccak(sdk.common.joined([root[..], sibling[..]]))
+    }
+    let public = sdk.common.joined([root[..], nullifier[..]])
+    for output in [[7u64, 60, 8], [9, 37, 10]] {
+        let (recipient, amount, nonce) = ([output[0]; 4], output[1], [output[2]; 4])
+        private.words.append_copy(sdk.common.joined([recipient[..], [amount][..], nonce[..]]))
+        public.append_copy(note(recipient, amount, nonce)[..].to_vec())
+    }
+    // The fee.
+    public.push(3)
+    let proof = sdk.Poseidon2Rate4.prove(circuit, private, public)?
+    // A ledger must also check the root and atomically mark the nullifier spent.
+    sdk.Poseidon2Rate4.verify(circuit, public, proof)?
+}
+
+pub fn main() fails { gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        run()?
+        std.sys.Stdio.write_out("Verified 100 = 60 + 37 + 3\n")?
+    }
+}

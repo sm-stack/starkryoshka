@@ -1,0 +1,91 @@
+/// The bytes of whole proofs, recorded from the Rust crate at 03c2580 with seed `[7; 32]`. Every size takes another path
+/// through the layouts: small and large lanes, both splits of the table, and both layouts of the index.
+namespace gkr_keccak
+
+/// SHAKE320 digests of a proof of [[Blueprint.prove]] in the order of [[proof_bytes]], and of an encoded indexed one.
+priv struct Pin { name: str, rate: u64, direct: str, indexed: str }
+
+priv fn pins() -> Vec<Pin> { [
+    Pin { name: "chain6", rate: 2, direct: "3cd72b57bda01104d0bdce59170e818308b90aea16553828b31d730968a575fe302ea3fabfa5f8f6", indexed: "253e48675e554be3922364ab92f2da38e49ba7013f15215cc3e74d726823296dc0a237a9ff34f34f" },
+    Pin { name: "chain6", rate: 4, direct: "a5f10110b9d3502eb04d02f173ff885f635fadf32b13ca83ba07853aa69ed5211d4e6bb6b63391d2", indexed: "8d97f2cda3463a68cb1ce6b565862756327462791f56afb64e27a723958b6cd729db8380c352068b" },
+    Pin { name: "chain6", rate: 1, direct: "bb387fb342b093ff8f55a4200d50fb735b852ad8bdd950ab171d31e9dd2ae8c41edf812873d6653c", indexed: "cbe83d308df939fcaba6fa854af534486bb5ed1b912138ee015e2da724c8ce59814c9c5464acfc35" },
+    Pin { name: "chain8", rate: 2, direct: "ff66ed4478b58e334786b3bf0e34de6e52788223f3e8bb54bfcb4e4de250ce0a5f6116b2fe3cf571", indexed: "60a23a498ac776d33110da900aee3328ca4ff731e9b1cba5e0996a818f54eca255ea1a7e43c6d188" },
+    Pin { name: "chain8", rate: 4, direct: "5f6d3f77b17fe02919d20e24ae36b32f6063de3b00f0c6ac3e5c976be6f0864a3cdbdcd55016f80b", indexed: "a30b165c6f953cc3848c50e5dcc6f5962b993af7061250ddb421d7c1c51d78dde45687e2876f762e" },
+    Pin { name: "chain8", rate: 1, direct: "98e4a498b3394c1a109bbea1c4a0c8ee2c7050f2d0a9215c31a9f0971fd9c4581a5e6b59a0b16fc1", indexed: "4117dd76f108973e52a14346facb163ac934642d7a59ccd2af069074cc2eb4767ec8bc73aeb06f4a" },
+    Pin { name: "chain10", rate: 2, direct: "1af05617ff71d3897cfde9ebb53d093705623424443ed9e06efdfb463f3538984a22d6d2dc2f684f", indexed: "66320b10e9a487b9537d517abbcd8b5c00f44fc9c8e3316e9453a1190d69441e75a770b9f18094c8" },
+    Pin { name: "chain10", rate: 4, direct: "f9e6b8a35f5ded8b501b654d5e62c67260cdca83ba72ce2eac56f711d77c8171d8ef04f469a4c973", indexed: "5ec3c7d71e21921c698dca7767c9655343ef96f72cb3ba072a8495bf23bbad14954f064445fb5a2c" },
+    Pin { name: "chain10", rate: 1, direct: "53f7b52c09021f7d32fb3c2259829b4f8318f3a906136b5e15f2b3b473df87b80f79331f6deb72a7", indexed: "54dab5ec43dc478cb10961e009ea90d1e65725f955331d65c67fee640f82afb67d403f409bfc956f" },
+    Pin { name: "chain12", rate: 2, direct: "4a8a4b4ec1d6347546b9cf0145da8b11aa6180d83b81b2650b3f078be7594ccb67dc8c37a4fa3b64", indexed: "92813c1b90c3bc03e1ab78767680c1b709152e5455c5593e1978db94d6ce00f215b524fa88bf95f4" },
+    Pin { name: "chain12", rate: 4, direct: "ca9bda95ba2630361461480eb04f033c75f133a0cf0de8a627a252f1b98efa0e6277c833c19528d2", indexed: "d5e9d52e07133c6a55f87e52f89f9f20e4337de6d443814b42ff8e7c913d8a787a85c642fbe3939b" },
+    Pin { name: "chain12", rate: 1, direct: "c4e5dcd266926ab42b550c0778d5934e80b9d5ed8ba955ae9b6781cff0092f3357eb1a51d480ca46", indexed: "d87e2a1af71536d532ac8386bdf8e173f544a0e9b1ae2a0efe80862a75e280009d5372df2d67939a" },
+    Pin { name: "chain13", rate: 2, direct: "b424d5d6b2a0a6f21a4996dcc3929ad4c1045d7ed6e5a0c601c87d84b7ee79399509d8208da12fa3", indexed: "ef923138da050e50e877abd219758e81e3f0e99160db9e856bcbe9f6963b13d169cbdc3ec0dbc77c" },
+    Pin { name: "chain13", rate: 4, direct: "41c20bf8f59044395881723e2ad70de3a5500d18a571d4648478c468a951f76dd10c4170c07f205b", indexed: "543b9e9088df873cbdbc717492215ca4c277421da9d9009f0e2127330b79a639e09a9b669ba83bca" },
+    Pin { name: "chain13", rate: 1, direct: "9830a785331c83c9cd1c8c8056053f5e582f01f3a48968cb58953c8b1deeb6dceb4e1e0c8f2b1906", indexed: "36336994229944d30aee4bc87e2e5497ef2c5dc61b8c2d3397a466e5bf1a79d5c00ecc0a2d704962" },
+    Pin { name: "sphincs", rate: 2, direct: "1241ef249fd831a538bd51db2ab32c739d28b685a7fcc58559f448ce7806ab84ecc06306d3fe7c9d", indexed: "9a65cca88555b663c03384f61da43ab7d1ba90dc384163f0b6aebbf45fd57510631601f646aed0c8" },
+    Pin { name: "sphincs", rate: 4, direct: "3029975707a4b76516bfa977fe5b743b7cb3fcdfbbf69eeff82bc506f4a04b3e89b0cc5ab4235df5", indexed: "71b31f77fbd87be28df6a11d3c4ab70f79db28d3905be1e4dbbf85efa0a332fa94832145a2953616" },
+    Pin { name: "sphincs", rate: 1, direct: "de9b91b5723bf5bd7344bec7bb142cf1157cc24ad185f76117062c612db09b1d923a914814b13295", indexed: "c8f505c88a9a1041926e8592f642fbb2f7cfd6f222f5d5de541c6d58052d95031abbff9885231db4" },
+    Pin { name: "tiny", rate: 2, direct: "1573d17a164a8779b36819482a3336215679ff77125c7e49e742bfc06810bdbec4d3f0eacdc8388d", indexed: "7e7bbdf4923c78eda7e34e9d18c493e2e33c65c5410dfbc2ef40a8c30313bc50fa6354aa3aabf496" },
+    Pin { name: "tiny", rate: 4, direct: "b65646bb790e961dd0d017b9dae4ad83242b1b0b451d4d20b2b7057d2a17807febcdeca31c6cd193", indexed: "5553cf43d347e4d2357a0854ec100dbb8ed3cd8196b057f6e6a289aef88fd9a985437c72e2babe3c" },
+    Pin { name: "tiny", rate: 1, direct: "012f97ba10206d29c34f9266ca469833ae82c44f3d90ddf413f433657b5cdb8edf40908cf498149a", indexed: "b04524a8fdc9b66b7bb51361448dd7d9dfdcd2330fa9a979bc9a3f6f240bc861cb42b8b20233c9f1" },
+] }
+
+const KEY_SPHINCS: str = "6029760ad45a4717ab2b6e82253b285dbdb2b6414de9a97db59f5c80e69a53b0c6c642f8fa3f4aa5"
+const KEY_TINY: str = "e57c2008c48c383d0c20373f9700eeccc2532924139a39b43a87d45de62c0dba7718ef5019e52b26"
+
+/// A chain of `2^log` hashes from the private word 42 to a public one.
+priv fn chain(log: u64) -> Example fails { BuildError } {
+    let (c, value) = (CircuitBuilder.new(), 42u64)
+    let word = c.private_word64()
+    for _ in 0..1u64 << log {
+        word = c.keccak256([word])[0]
+        value = hash_words(.Keccak256, [value])[0]
+    }
+    let expected = c.public_word64()
+    c.assert_eq_word64(word, expected)
+    Example { bp: c.compile()?, inputs: inputs_of([42], []), public: [value] }
+}
+
+priv fn case_of(name: str) -> Example needs { std.sys.Fs } fails { BuildError, std.sys.IoError, std.Malformed } {
+    match name {
+        "chain6" => chain(6)?
+        "chain8" => chain(8)?
+        "chain10" => chain(10)?
+        "chain12" => chain(12)?
+        "chain13" => chain(13)?
+        "sphincs" => signature_example(LeanSphincsParams.STANDARD, upstream_signature()?)?
+        _ => signature_example(LeanSphincsParams.TEST, signed(LeanSphincsParams.TEST, 11))?
+    }
+}
+
+priv fn check_pin<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    move x: Example, pin: Pin,
+) needs {
+    std.tasks.Tasks, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.test.Asserts,
+} fails { leanvm_verifier.VerifierError, ProverError, Missing } {
+    let .Some(proof) = circuit_proof<H, S, R>(x.bp, x.inputs, x.public, 7) else { fail Missing.Value }
+    assert std.enc.hex_str(leanpcs.shake320(proof_bytes<S, R>(proof))) == pin.direct
+    x.bp.verify<H, S, R>(x.public, proof)?
+    let _ = seeded<H, S, R>(move x.bp, x.inputs, x.public, pin.indexed)?
+}
+
+@timeout(ms: 120000)
+test "proofs of every size match the Rust prover" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu,
+        leanvm_verifier.NonceFinder.Cpu,
+    } {
+        for pin in pins() {
+            let x = case_of(pin.name)?
+            if pin.rate == 1 {
+                check_pin<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(move x, pin)?
+            } else if pin.rate == 2 {
+                check_pin<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move x, pin)?
+            } else {
+                check_pin<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move x, pin)?
+            }
+        }
+    }
+}

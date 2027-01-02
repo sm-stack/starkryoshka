@@ -1,0 +1,60 @@
+/// Leaf order, rate, work schedule and claim transcript are one protocol choice.
+namespace leanpcs
+
+/// A suite over sponges `S` with roots `R`.
+pub trait HashSuite<S, R> {
+    fn leaf_order() -> leanvm_verifier.LeafOrder
+    fn log_inv_rate() -> u64
+    /// The schedule of `n = 16 + index` variables.
+    fn schedule_at(index: u64) -> Schedule
+    /// Application-specific duplex, separate from the PCS claim transcript.
+    fn tagged(tag: u64, header: u64) -> S
+    /// The transcript of a single opening. Fails on a size outside the PCS window.
+    fn claim_seed(claim: PcsClaim<R>) -> S fails { leanvm_verifier.VerifierError }
+}
+
+/// Goldilocks Poseidon2 at rate 1/16.
+@derive(Copy)
+pub struct Poseidon2Goldilocks {}
+
+/// Goldilocks Poseidon2 at rate 1/4.
+@derive(Copy)
+pub struct Poseidon2Rate4 {}
+
+impl HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest> for Poseidon2Goldilocks {
+    fn leaf_order() -> leanvm_verifier.LeafOrder { .Ascending }
+    fn log_inv_rate() -> u64 { 4 }
+    fn schedule_at(index: u64) -> Schedule { RATE16[index] }
+    fn tagged(tag: u64, header: u64) -> leanvm_verifier.Sponge { leanvm_verifier.Sponge.tagged(tag, header) }
+    fn claim_seed(claim: PcsClaim<transcript.poseidon2.Digest>) -> leanvm_verifier.Sponge fails { leanvm_verifier.VerifierError } {
+        leanvm_verifier.Sponge.claim(claim.root, claim.point, claim.value, 4)
+    }
+}
+
+impl HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest> for Poseidon2Rate4 {
+    fn leaf_order() -> leanvm_verifier.LeafOrder { .Ascending }
+    fn log_inv_rate() -> u64 { 2 }
+    fn schedule_at(index: u64) -> Schedule { RATE4[index] }
+    fn tagged(tag: u64, header: u64) -> leanvm_verifier.Sponge { leanvm_verifier.Sponge.tagged(tag, header) }
+    fn claim_seed(claim: PcsClaim<transcript.poseidon2.Digest>) -> leanvm_verifier.Sponge fails { leanvm_verifier.VerifierError } {
+        leanvm_verifier.Sponge.claim(claim.root, claim.point, claim.value, 2)
+    }
+}
+
+/// The leanPCS ladder reduces the domain by four bits after the lane rounds. Fails on a size without a schedule.
+pub fn schedule<H: HashSuite<S, R>, S, R>(
+    n: u64,
+) -> leanvm_verifier.WhirConfig needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    if n < MIN_VARIABLES || n > MAX_VARIABLES { fail .CommittedSize }
+    let row = HashSuite.schedule_at<H>(n - MIN_VARIABLES)
+    let (queries, work): (Vec<u64>, Vec<u32>) = ([], [])
+    for i in 0..6u64 {
+        if row.queries[i] == 0 { break }
+        queries.push(row.queries[i])
+        work.push(row.work[i])
+    }
+    let shape = leanvm_verifier.Shape {
+        initial_reduction: 4, fold: 5, order: HashSuite.leaf_order<H>(), ..leanvm_verifier.Shape.LEANVM
+    }
+    leanvm_verifier.derive_config_with(shape, n, HashSuite.log_inv_rate<H>(), queries, work)?
+}

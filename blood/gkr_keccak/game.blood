@@ -1,0 +1,226 @@
+/// The transcript of both sides, and the masked sumcheck rounds.
+namespace gkr_keccak
+
+/// What only a prover knows. A verifier has none of it.
+priv struct Tables {
+    /// M, then Z.
+    masks: Vec<[u64; 3]>
+    /// The table with its free cells, lane by lane.
+    packed: Vec<u64>
+    /// The permutations.
+    batch: KeccakBatch
+}
+
+pub fn Tables.none() -> Tables {
+    Tables { masks: [], packed: [], batch: KeccakBatch { inputs: [], outputs: [], intermediates: [], table: [] } }
+}
+
+/// Whether this is the prover's side.
+pub fn Tables.proving(t: Tables) -> bool { t.packed.len() > 0 }
+
+/// The words of a lane.
+pub fn Tables.lane(t: Tables, l: u64) -> [u64] from { t } {
+    let (stride, count) = (lane_stride(t.batch.inputs.len()), t.batch.inputs.len())
+    t.packed[l * stride..l * stride + count]
+}
+
+/// The prover's or the verifier's end of the transcript. The last methods let tests replace masks while a proof is
+/// under way.
+pub trait Channel {
+    /// Send private values, or overwrite them with those that the other side sent.
+    fn exchange(mut c: Self, mut values: [leanvm_verifier.E]) fails { leanvm_verifier.VerifierError }
+    /// The same for values that follow from public ones.
+    fn public_exchange(mut c: Self, mut values: [leanvm_verifier.E]) fails { leanvm_verifier.VerifierError } {
+        c.exchange(mut values)?
+    }
+    /// Whether the values come from a proof.
+    fn reads(c: Self) -> bool { false }
+    /// Whether masks have to follow the values that [[Channel.exchange]] returned.
+    fn fits(c: Self) -> bool { false }
+    /// The last sumcheck starts. The masks have to satisfy an equation with these weights.
+    fn finalize(mut c: Self, mut t: Tables, weights: [[u64; 3]], target: [u64; 3]) {}
+    fn fit_slices(mut c: Self, mut t: Tables, kernel: [[u64; 3]]) {}
+    fn fit_blinds(mut c: Self, mut t: Tables, levels: Levels, point: [[u64; 3]]) {}
+}
+
+/// The messages of a proof.
+priv struct Reader { stream: Vec<leanvm_verifier.E>, at: u64 }
+
+impl Channel for Reader {
+    fn exchange(mut c: Reader, mut values: [leanvm_verifier.E]) fails { leanvm_verifier.VerifierError } {
+        if values.len() > c.stream.len() - c.at { fail .ProofExhausted }
+        for i in 0..values.len() { values[i] = c.stream[c.at + i] }
+        c.at += values.len()
+    }
+    fn reads(c: Reader) -> bool { true }
+}
+
+/// A reduction under way.
+priv struct Game<C, S> { io: C, tables: Tables, sponge: S, ledger: Ledger }
+
+priv fn require(ok: bool, error: leanvm_verifier.VerifierError) fails { leanvm_verifier.VerifierError } {
+    if !ok { fail error }
+}
+
+/// The inner product over the shorter length.
+priv fn dot(a: [leanvm_verifier.E], b: [leanvm_verifier.E]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let sum = leanvm_verifier.E.ZERO
+    for i in 0..std.num.min(a.len(), b.len()) { sum = sum.add(a[i].mul(b[i])) }
+    sum
+}
+
+priv fn observe<S: leanvm_verifier.Duplex<R>, R>(mut sponge: S, x: leanvm_verifier.E) needs { leanvm_verifier.Trace } {
+    sponge.observe(x)
+    if leanvm_verifier.Trace.active() { leanvm_verifier.report(sponge.events(true)) }
+}
+
+pub fn Game.sample<C, S: leanvm_verifier.Duplex<R>, R>(mut g: Game<C, S>) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let x = g.sponge.sample()
+    if leanvm_verifier.Trace.active() { leanvm_verifier.report(g.sponge.events(true)) }
+    x.sourced(.Challenge)
+}
+
+pub fn Game.draw<C, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, n: u64,
+) -> Vec<leanvm_verifier.E> needs { leanvm_verifier.Trace } {
+    let out = Vec.with_capacity<leanvm_verifier.E>(n)
+    for _ in 0..n { out.push(g.sample()) }
+    out
+}
+
+/// Observe what was exchanged.
+priv fn Game.record<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, mut values: [leanvm_verifier.E],
+) needs { leanvm_verifier.Trace } {
+    if g.io.reads() { for i in 0..values.len() { values[i] = values[i].sourced(.Scalar) } }
+    for x in values { observe(mut g.sponge, x) }
+}
+
+pub fn Game.send<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, mut values: [leanvm_verifier.E],
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    g.io.exchange(mut values)?
+    g.record(mut values)
+}
+
+pub fn Game.send_public<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, mut values: [leanvm_verifier.E],
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    g.io.public_exchange(mut values)?
+    g.record(mut values)
+}
+
+/// Exchange private evaluations under the masks from `offset`.
+pub fn Game.masked<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, offset: u64, row: [[u64; 3]],
+) -> Vec<leanvm_verifier.E> needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let values: Vec<leanvm_verifier.E> = Vec.filled(row.len(), leanvm_verifier.E.ZERO)
+    if g.tables.masks.len() > 0 {
+        for i in 0..row.len() { values[i] = leanvm_verifier.E.from_limbs(add3(row[i], g.tables.masks[offset + i])) }
+    }
+    g.send(mut values)?
+    if g.io.fits() { for i in 0..row.len() { g.tables.masks[offset + i] = add3(row[i], values[i].limbs()) } }
+    values
+}
+
+/// A sumcheck under way. The running claim is about the sum of the private polynomial and a mask, whose own sum is
+/// `carry`. With X^2 + X and X^3 + X, which vanish on Booleans, a round of the mask is
+/// `carry X + rho (a + b (X^2 + X) + c (X^3 + X))`, so the mask's sum needs no message.
+priv struct Sumcheck {
+    claim: leanvm_verifier.E
+    carry: leanvm_verifier.E
+    rho: leanvm_verifier.E
+    /// 1 / (t^2 + t) for the evaluation point t = X.
+    inverse: leanvm_verifier.E
+    /// Masks from here, `degree` per round.
+    start: u64
+    degree: u64
+    point: Vec<leanvm_verifier.E>
+}
+
+/// What a prover's round polynomial still adds up to.
+pub fn Sumcheck.private_claim(sc: Sumcheck) -> [u64; 3] { add3(sc.claim.limbs(), sc.carry.limbs()) }
+
+/// The last challenge.
+pub fn Sumcheck.last(sc: Sumcheck) -> [u64; 3] { sc.point[sc.point.len() - 1].limbs() }
+
+pub fn Game.begin<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, claim: leanvm_verifier.E, cubic: bool,
+) -> Sumcheck needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let t = leanvm_verifier.E.GEN
+    let inverse = t.mul(t).add(t).inv()
+    let carry = evaluate_form(g.ledger.pending, g.tables.masks)
+    let rho = leanvm_verifier.E.ZERO
+    if !g.ledger.finalizing {
+        rho = g.sample()
+        require(rho.checked_nonzero(), .ZeroChallenge)?
+    }
+    Sumcheck { claim, carry, rho, inverse, start: g.ledger.offset, degree: if cubic { 3 } else { 2 }, point: [] }
+}
+
+/// One round. A prover passes the constant, the quadratic and the cubic coefficient of its round polynomial. The
+/// linear one follows from the claim. Returns the challenge.
+///
+/// The messages are g(0), g(t) and, for cubics, g(t + 1). In characteristic two, (g(X) + g(0) + claim X) / (X^2 + X)
+/// has degree at most one. An indexed program sends g(0) and the coefficients of that quotient instead, in the basis
+/// (1, X + 1).
+pub fn Game.round<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, mut sc: Sumcheck, private: [[u64; 3]; 3],
+) -> leanvm_verifier.E needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let (zero, one, t) = (leanvm_verifier.E.ZERO, leanvm_verifier.E.ONE, leanvm_verifier.E.GEN)
+    let coefficients = g.ledger.indexed && !g.ledger.finalizing
+    let masking = g.tables.masks.len() > 0 && !g.ledger.finalizing
+    let cubic = sc.degree == 3
+    let at = sc.start + sc.degree * sc.point.len()
+    let (sums, mask) = ([zero; 3], [zero; 3])
+    for i in 0..sc.degree { sums[i] = leanvm_verifier.E.from_limbs(private[i]) }
+    if masking {
+        for i in 0..sc.degree {
+            mask[i] = leanvm_verifier.E.from_limbs(g.tables.masks[at + i])
+            sums[i] = sums[i].add(sc.rho.mul(mask[i]))
+        }
+    }
+    if !coefficients && !g.io.reads() {
+        let scale = t.mul(t).add(t)
+        let (c0, c1, c2) = (sums[0], sums[1], sums[2])
+        sums[1] = c0.add(t.mul(sc.claim)).add(scale.mul(c1.add(t.add(one).mul(c2))))
+        sums[2] = if cubic { c0.add(t.add(one).mul(sc.claim)).add(scale.mul(c1.add(t.mul(c2)))) } else { zero }
+    }
+    let (first, third) = ([sums[0], sums[1]], [sums[2]])
+    g.send(mut first[..])?
+    let (a, b) = (first[0], first[1])
+    // The recorded membership program allocates q before the third message.
+    let q = if coefficients { b } else { b.add(a).add(t.mul(sc.claim)).mul(sc.inverse) }
+    if cubic { g.send(mut third[..])? }
+    let (slope, offset) = (third[0], one)
+    if !coefficients {
+        slope = if cubic { third[0].add(b).add(sc.claim).mul(sc.inverse) } else { zero }
+        offset = t
+    }
+    let r = g.sample()
+    if masking {
+        let bend = r.mul(r).add(r)
+        let moved = mask[0].add(mask[1].mul(bend)).add(mask[2].mul(r.mul(r).mul(r).add(r)))
+        sc.carry = r.mul(sc.carry).add(sc.rho.mul(moved))
+        if g.io.fits() {
+            // Interpolate the difference between the received and the actual messages. Its Boolean sum is zero.
+            let (da, db) = (a.add(sums[0]), b.add(sums[1]))
+            let delta = [da, db, third[0].add(sums[2])]
+            if !coefficients {
+                let dc = if cubic { delta[2].add(db).mul(sc.inverse) } else { zero }
+                delta = [da, da.add(db).mul(sc.inverse).add(t.add(one).mul(dc)), dc]
+            }
+            let scale = sc.rho.inv()
+            for i in 0..sc.degree { g.tables.masks[at + i] = mask[i].add(delta[i].mul(scale)).limbs() }
+            sc.carry = sc.carry.add(delta[0]).add(bend.mul(delta[1].add(r.add(one).mul(delta[2]))))
+        }
+    }
+    sc.point.push(r)
+    sc.claim = a.add(r.mul(sc.claim)).add(r.mul(r).add(r).mul(q.add(r.add(offset).mul(slope))))
+    r
+}
+
+/// Account for the masks of a finished sumcheck.
+pub fn Game.end<C, S>(mut g: Game<C, S>, sc: Sumcheck) needs { leanvm_verifier.Trace } {
+    if !g.ledger.finalizing { g.ledger.record_mask(sc.point, sc.rho, sc.degree) }
+}

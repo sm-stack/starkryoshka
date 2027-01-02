@@ -21,13 +21,14 @@ pub fn eq_kernel(point: [E]) -> Vec<E> needs { Trace } {
 }
 
 /// The words of untagged elements.
-priv fn limbs_of(values: [E]) -> Vec<[u64; 3]> {
+pub fn limbs_of(values: [E]) -> Vec<[u64; 3]> {
     let out = Vec.with_capacity<[u64; 3]>(values.len())
     for v in values { out.push(v.limbs()) }
     out
 }
 
-priv fn lifted(values: [[u64; 3]]) -> Vec<E> {
+/// Untagged elements from their words.
+pub fn lifted(values: [[u64; 3]]) -> Vec<E> {
     let out = Vec.with_capacity<E>(values.len())
     for v in values { out.push(E.from_limbs(v)) }
     out

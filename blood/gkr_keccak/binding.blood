@@ -1,0 +1,156 @@
+/// Sparse equations for the mask table M. Independent Z entries alternate with M in each of the three limb blocks and
+/// blind the combined sumcheck.
+namespace gkr_keccak
+
+const PRODUCT_ROUNDS: u64 = 8
+
+/// The end of the M entries that one of [[circuit_triples]] or the first sumchecks can reach.
+priv fn active_masks(log_batch: u64) -> u64 { (product_offset(log_batch) + 3 * PRODUCT_ROUNDS + 31) / 32 * 32 }
+
+/// First mask of the product check.
+priv fn product_offset(log_batch: u64) -> u64 { if log_batch > STANDARD_LOG_BATCH { 2640 } else { 2048 } }
+
+/// What a physical block of the table holds: a witness piece (0 to 3), a limb of the masks (4 to 6) or padding.
+priv fn block_index(half: bool, q: u64) -> u64 {
+    let (large, small): ([u64; 8], [u64; 4]) = ([0, 4, 5, 1, 6, 2, 3, 7], [0, 4, 5, 6])
+    if half { large[q] } else { small[q] }
+}
+
+const DIGEST: u64 = 265
+const WIRE: u64 = 266
+const SQUARE: u64 = 296
+const MUX: u64 = 326
+const DUMMY: u64 = 334
+const FIRST_COEFF: u64 = 337
+
+/// Mask entries whose third is the product of the first two.
+priv fn chi_triples() -> Vec<[u64; 3]> {
+    let triples = Vec.with_capacity<[u64; 3]>(158)
+    for r in 0..24u64 {
+        let base = 10 * r
+        for i in 0..5u64 { triples.push([base + shift(i, 1), base + shift(i, 2), base + 5 + i]) }
+    }
+    triples
+}
+
+/// The products of the membership relation.
+priv fn membership_triples() -> Vec<[u64; 3]> {
+    let triples = chi_triples()
+    for i in 0..30u64 { triples.push([WIRE + i, WIRE + i, SQUARE + i]) }
+    for i in 0..8u64 { triples.push([WIRE + 25, WIRE + i, MUX + i]) }
+    triples
+}
+
+/// The weight of a mask entry in an equation.
+@derive(Copy)
+priv struct Term { at: u64, weight: leanvm_verifier.E }
+
+/// Weights of consecutive entries.
+priv fn block(offset: u64, weights: [leanvm_verifier.E]) -> Vec<Term> {
+    let out = Vec.with_capacity<Term>(weights.len())
+    for i in 0..weights.len() { out.push(Term { at: offset + i, weight: weights[i] }) }
+    out
+}
+
+priv fn add_form(mut form: Vec<Term>, other: [Term], scale: leanvm_verifier.E) needs { leanvm_verifier.Trace } {
+    for t in other { form.push(Term { at: t.at, weight: t.weight.mul(scale) }) }
+}
+
+/// The value of a form, zero for a verifier without `data`.
+priv fn evaluate_form(form: [Term], data: [[u64; 3]]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let sum = leanvm_verifier.E.ZERO
+    if data.len() == 0 { return sum }
+    for t in form { sum = sum.add(leanvm_verifier.E.from_limbs(data[t.at]).mul(t.weight)) }
+    sum
+}
+
+/// A linear equation between mask entries.
+priv struct Equation { form: Vec<Term>, value: leanvm_verifier.E }
+
+/// The masks of a sumcheck whose weights wait for the batching coin of `equation`.
+priv struct Deferred { equation: u64, offset: u64, degree: u64, rho: leanvm_verifier.E, point: Vec<leanvm_verifier.E> }
+
+/// Everything that the public values say about the masks.
+priv struct Ledger {
+    /// Next mask of a round message.
+    offset: u64
+    /// Rounds of the first sumcheck.
+    first_rounds: u64
+    pending: Vec<Term>
+    equations: Vec<Equation>
+    finalizing: bool
+    /// Send coefficients instead of evaluations, and defer the suffix products.
+    indexed: bool
+    masks: Vec<Deferred>
+}
+
+pub fn Ledger.new(indexed: bool, first_rounds: u64) -> Ledger {
+    Ledger { offset: FIRST_COEFF, first_rounds, pending: [], equations: [], finalizing: false, indexed, masks: [] }
+}
+
+/// Add the masks of a finished sumcheck to the pending equation.
+pub fn Ledger.record_mask(
+    mut l: Ledger, point: [leanvm_verifier.E], rho: leanvm_verifier.E, degree: u64,
+) needs { leanvm_verifier.Trace } {
+    let one = leanvm_verifier.E.ONE
+    let old = l.pending.len()
+    let suffix = one
+    if l.indexed {
+        // Defer the suffix scan until the equation batching coin is known. This folds the coin into rho once per
+        // sumcheck.
+        suffix = leanvm_verifier.E.product(point)
+        l.masks.push(Deferred { equation: l.equations.len(), offset: l.offset, degree, rho, point: point.to_vec() })
+    } else {
+        // Apply the suffix products once, after all coordinates are known.
+        for up in 0..point.len() {
+            let i = point.len() - 1 - up
+            let r = point[i]
+            let weight = rho.mul(suffix)
+            let offset = l.offset + i * degree
+            l.pending.push(Term { at: offset, weight })
+            l.pending.push(Term { at: offset + 1, weight: weight.mul(r.mul(r).add(r)) })
+            if degree == 3 { l.pending.push(Term { at: offset + 2, weight: weight.mul(r.mul(r).mul(r).add(r)) }) }
+            suffix = suffix.mul(r)
+        }
+    }
+    for i in 0..old { l.pending[i].weight = l.pending[i].weight.mul(suffix) }
+    l.offset += degree * point.len()
+}
+
+/// Close the pending equation.
+pub fn Ledger.finish(mut l: Ledger, end: leanvm_verifier.E, extra: Vec<Term>) {
+    let form = move l.pending
+    l.pending = []
+    form.append_copy(extra)
+    l.equations.push(Equation { form: move form, value: end })
+}
+
+/// All equations batched by powers of `beta`: the weights of the first `size` entries, and the target.
+pub fn Ledger.batch(
+    l: Ledger, beta: leanvm_verifier.E, size: u64,
+) -> (Vec<leanvm_verifier.E>, leanvm_verifier.E) needs { leanvm_verifier.Trace } {
+    let weights: Vec<leanvm_verifier.E> = Vec.filled(size, leanvm_verifier.E.ZERO)
+    let (target, power) = (leanvm_verifier.E.ZERO, leanvm_verifier.E.ONE)
+    let next = 0u64
+    for j in 0..l.equations.len() {
+        while next < l.masks.len() && l.masks[next].equation == j {
+            let degree = l.masks[next].degree
+            let w = power.mul(l.masks[next].rho)
+            for up in 0..l.masks[next].point.len() {
+                let i = l.masks[next].point.len() - 1 - up
+                let r = l.masks[next].point[i]
+                let start = l.masks[next].offset + i * degree
+                weights[start] = weights[start].add(w)
+                w = w.mul(r)
+                let square = w.mul(r)
+                weights[start + 1] = weights[start + 1].add(square.add(w))
+                if degree == 3 { weights[start + 2] = weights[start + 2].add(square.mul(r).add(w)) }
+            }
+            next += 1
+        }
+        for t in l.equations[j].form { weights[t.at] = weights[t.at].add(power.mul(t.weight)) }
+        target = target.add(power.mul(l.equations[j].value))
+        power = power.mul(beta)
+    }
+    (move weights, target)
+}

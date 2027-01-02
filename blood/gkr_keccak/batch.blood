@@ -1,0 +1,65 @@
+/// Bit-packed round traces. These contain private witness data.
+namespace gkr_keccak
+
+/// Instances per task of a trace.
+const TRACE_BLOCK: u64 = 256
+
+/// A power-of-two batch with 4 to 65,536 independent instances. States are in `x + 5 y` order.
+pub struct KeccakBatch {
+    priv inputs: Vec<[u64; 25]>
+    priv outputs: Vec<[u64; 25]>
+    /// The states after each round's linear layer.
+    priv intermediates: Vec<Vec<[u64; 25]>>
+    /// Inputs in lanes 0 to 24, a path bit or free cells, and digests in lanes 26 to 29.
+    priv table: Vec<[u64; 32]>
+}
+
+/// Trace arbitrary Keccak-f inputs. None for an unsupported number of them.
+pub fn KeccakBatch.trace(move inputs: Vec<[u64; 25]>) -> Option<KeccakBatch> needs { std.tasks.Tasks } {
+    let count = inputs.len()
+    if count < 4 || count > 1u64 << MAX_LOG_BATCH || count & (count - 1) != 0 { return .None }
+    let outputs = inputs.clone()
+    let intermediates = Vec.with_capacity<Vec<[u64; 25]>>(24)
+    for r in 0..24u64 {
+        let b: Vec<[u64; 25]> = Vec.filled(count, [0u64; 25])
+        let from = outputs[..]
+        std.tasks.par_for_chunks_mut(mut b, TRACE_BLOCK) { k, mut out =>
+            for i in 0..out.len() { out[i] = linear(from[k * TRACE_BLOCK + i]) }
+        }
+        let middle = b[..]
+        std.tasks.par_for_chunks_mut(mut outputs, TRACE_BLOCK) { k, mut out =>
+            for i in 0..out.len() { out[i] = nonlinear(middle[k * TRACE_BLOCK + i], RC[r]) }
+        }
+        intermediates.push(move b)
+    }
+    let table = Vec.with_capacity<[u64; 32]>(count)
+    for j in 0..count {
+        let row: [u64; 32] = [0; 32]
+        for l in 0..25u64 { row[l] = inputs[j][l] }
+        for l in 0..4u64 { row[26 + l] = outputs[j][l] }
+        table.push(row)
+    }
+    .Some(KeccakBatch { inputs: move inputs, outputs: move outputs, intermediates: move intermediates, table: move table })
+}
+
+/// Final permutation outputs in input order.
+pub fn KeccakBatch.outputs(b: KeccakBatch) -> [[u64; 25]] from { b } { b.outputs[..] }
+
+/// Linear layer outputs for one round below 24.
+pub fn KeccakBatch.intermediate(b: KeccakBatch, r: u64) -> [[u64; 25]] from { b } { b.intermediates[r][..] }
+
+/// The private table of a witness. None if it does not prove the statement.
+pub fn KeccakBatch.membership(public: Statement, w: Secret) -> Option<KeccakBatch> needs { std.tasks.Tasks } {
+    let .Some(walk) = walk(public.mode, w) else { return .None }
+    if walk.statement != public { return .None }
+    let inputs = Vec.filled(1u64 << batch_log(public.depth.to_u64()), [0u64; 25])
+    for i in 0..walk.calls.len() {
+        for l in 0..8u64 { inputs[i][l] = walk.calls[i].input[l] }
+        inputs[i][8] = suffix(public.mode).to_u64()
+        inputs[i][16] = 1u64 << 63
+    }
+    let .Some(traced) = KeccakBatch.trace(move inputs) else { return .None }
+    let batch = move traced
+    for i in 0..walk.calls.len() { batch.table[i][25] = if walk.calls[i].right { std.u64.MAX } else { 0 } }
+    .Some(move batch)
+}

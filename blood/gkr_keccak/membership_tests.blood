@@ -1,0 +1,248 @@
+namespace gkr_keccak
+
+priv fn sample_secret(depth: u64) -> Secret {
+    let (siblings, path_bits): (Vec<[u8; 32]>, Vec<bool>) = ([], [])
+    for i in 0..depth {
+        siblings.push([i.to_u8(); 32])
+        path_bits.push(i % 3 == 0)
+    }
+    Secret { secret: [42; 32], siblings: move siblings, path_bits: move path_bits }
+}
+
+/// The root, the stream's little-endian limbs, then the opening.
+priv fn proof_bytes<S: leanvm_verifier.Duplex<R>, R>(proof: Proof<R>) -> Vec<u8> {
+    let bytes = leanvm_verifier.Duplex.encode<S>(proof.root)
+    for x in proof.stream { for limb in x.limbs() { bytes.push_u64_le(limb) } }
+    bytes.push_bytes(proof.opening)
+    bytes
+}
+
+// V2, seed [7; 32]. Pin all payload components independently of verifier acceptance, including the first valid grinding
+// nonces.
+const PIN_RATE4: [u8; 40] = [
+    14, 71, 67, 167, 213, 8, 183, 43, 93, 251, 119, 181, 162, 149, 108, 144, 122, 167, 145, 47, 131, 19, 191, 239, 218,
+    2, 62, 23, 191, 59, 109, 101, 152, 223, 110, 73, 186, 197, 201, 180,
+]
+const PIN_SHAKE: [u8; 40] = [
+    156, 186, 46, 165, 80, 244, 75, 18, 185, 33, 140, 3, 203, 41, 118, 101, 192, 187, 155, 139, 51, 67, 96, 30, 80, 6,
+    178, 80, 165, 129, 133, 111, 218, 149, 116, 70, 19, 129, 207, 195,
+]
+const PIN_RATE16: [u8; 40] = [
+    129, 70, 227, 180, 122, 123, 31, 254, 98, 58, 110, 217, 74, 91, 87, 94, 229, 111, 7, 106, 253, 149, 91, 25, 227,
+    107, 72, 26, 14, 130, 213, 190, 21, 183, 142, 82, 226, 141, 153, 11,
+]
+
+/// The bytes of a pinned proof at depth 32.
+priv fn pin(rate: u64) -> [u8; 40] { if rate == 2 { PIN_RATE4 } else if rate == 1 { PIN_SHAKE } else { PIN_RATE16 } }
+
+priv fn membership_batch(s: Statement, w: Secret) -> KeccakBatch needs { std.tasks.Tasks } fails { Missing } {
+    match KeccakBatch.membership(s, w) {
+        .Some(batch) => move batch
+        .None => fail Missing.Value
+    }
+}
+
+/// A proof at some depth that verifies. At depth 4 also that no other proof does, and at depth 32 that it has the pinned
+/// bytes.
+priv fn check_suite<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    depth: u64, mode: KeccakMode,
+) needs {
+    std.tasks.Tasks, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.test.Asserts,
+} fails { leanvm_verifier.VerifierError, Missing } {
+    let w = sample_secret(depth)
+    let .Some(s) = GkrKeccakMembership.statement(mode, w) else { fail Missing.Value }
+    let proof = build<H, S, R>(s, membership_batch(s, w)?, [7; 32])?
+    verify<H, S, R>(s, proof)?
+    if depth == 32 && mode is .Keccak256 {
+        assert leanpcs.shake320(proof_bytes<S, R>(proof)) == pin(leanpcs.HashSuite.log_inv_rate<H>())
+    }
+    if depth != 4 { return }
+    let len = proof.stream.len()
+    for i in [0u64, 1, 25, len - 100, len - 30, len - 1] {
+        let old = proof.stream[i]
+        proof.stream[i] = old.add(leanvm_verifier.E.ONE)
+        assert (try verify<H, S, R>(s, proof)) is .Err(_)
+        proof.stream[i] = old
+    }
+    for nullifier in [false, true] {
+        let bad = s
+        if nullifier { bad.nullifier[0] ^= 1 } else { bad.root[0] ^= 1 }
+        assert (try verify<H, S, R>(bad, proof)) is .Err(_)
+    }
+    proof.opening[0] ^= 1
+    assert (try verify<H, S, R>(s, proof)) is .Err(_)
+    proof.opening[0] ^= 1
+    let root = proof.root
+    proof.root = leanvm_verifier.Duplex.leaf<S>([0; 64])
+    assert (try verify<H, S, R>(s, proof)) is .Err(_)
+    proof.root = root
+    verify<H, S, R>(s, proof)?
+    proof.stream.push(leanvm_verifier.E.ZERO)
+    assert (try verify<H, S, R>(s, proof)) is .Err(.ProofNotConsumed)
+    proof.stream.truncate(len - 1)
+    assert (try verify<H, S, R>(s, proof)) is .Err(.ProofExhausted)
+}
+
+test "suite matrix" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        for depth in [0u64, 4, 32] {
+            for mode in [KeccakMode.Keccak256, .Shake256_320] {
+                check_suite<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(depth, mode)?
+                check_suite<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(depth, mode)?
+                check_suite<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(depth, mode)?
+            }
+        }
+    }
+}
+
+test "permutations and membership" {
+    provide { std.tasks.PoolTasks } {
+        for depth in 0..=32u64 {
+            let w = sample_secret(depth)
+            for mode in [KeccakMode.Keccak256, .Shake256_320] {
+                let .Some(s) = GkrKeccakMembership.statement(mode, w) else { fail Missing.Value }
+                let b = membership_batch(s, w)?
+                for i in 0..b.inputs.len() {
+                    let state = b.inputs[i]
+                    transcript.keccak_f1600(mut state)
+                    assert state == b.outputs()[i]
+                }
+                assert words(s.root)[..] == b.outputs()[if depth == 0 { 0 } else { depth + 1 }][..4]
+                assert words(s.nullifier)[..] == b.outputs()[1][..4]
+                w.secret[0] ^= 1
+                assert KeccakBatch.membership(s, w) is .None
+                w.secret[0] ^= 1
+                if depth > 0 {
+                    w.siblings[0][1] ^= 1
+                    assert KeccakBatch.membership(s, w) is .None
+                    w.siblings[0][1] ^= 1
+                    w.path_bits[0] = !w.path_bits[0]
+                    assert KeccakBatch.membership(s, w) is .None
+                    w.path_bits[0] = !w.path_bits[0]
+                }
+            }
+            w.path_bits.push(false)
+            assert GkrKeccakMembership.statement(.Keccak256, w) is .None
+        }
+        assert GkrKeccakMembership.statement(.Keccak256, sample_secret(33)) is .None
+    }
+}
+
+test "a changed witness table is rejected" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        let w = sample_secret(4)
+        let .Some(s) = GkrKeccakMembership.statement(.Keccak256, w) else { fail Missing.Value }
+        for cell in [[0u64, 4], [2, 25], [3, 8], [1, 26], [3, 16]] {
+            let batch = membership_batch(s, w)?
+            batch.table[cell[0]][cell[1]] ^= 1
+            assert (try build<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, move batch, [13; 32])) is .Err(_)
+        }
+    }
+}
+
+test "fresh randomness" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu,
+        leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let w = sample_secret(0)
+        let .Some(s) = GkrKeccakMembership.statement(.Keccak256, w) else { fail Missing.Value }
+        let a = prove<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, w)?
+        let b = prove<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, w)?
+        verify<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, a)?
+        verify<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, b)?
+        assert a.root != b.root
+        for i in 0..a.stream.len() { assert a.stream[i] != b.stream[i] }
+    }
+}
+
+/// The words of ChaCha12 from the start, one block at a time.
+@overflow(wrap)
+priv fn chacha_reference(seed: [u8; 32], count: u64) -> Vec<u64> {
+    let (out, block): (Vec<u64>, u64) = ([], 0)
+    while out.len() < count {
+        let start: [u32; 16] = [0; 16]
+        let constants: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]
+        for i in 0..4u64 { start[i] = constants[i] }
+        for i in 0..8u64 { start[4 + i] = std.bytes.load_u32_le(seed, 4 * i) }
+        start[12] = (block & 0xffff_ffff).to_u32()
+        start[13] = (block >> 32).to_u32()
+        let s = start
+        for _ in 0..6u64 {
+            for q in [[0u64, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15], [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]] {
+                for turn in [[16u32, 12], [8, 7]] {
+                    s[q[0]] += s[q[1]]
+                    s[q[3]] = (s[q[3]] ^ s[q[0]]).rotate_left(turn[0])
+                    s[q[2]] += s[q[3]]
+                    s[q[1]] = (s[q[1]] ^ s[q[2]]).rotate_left(turn[1])
+                }
+            }
+        }
+        for i in 0..8u64 { out.push((s[2 * i] + start[2 * i]).to_u64() | ((s[2 * i + 1] + start[2 * i + 1]).to_u64() << 32)) }
+        block += 1
+    }
+    out.truncate(count)
+    out
+}
+
+test "every part of the stream is seekable" {
+    let (rng, all) = (ChaCha12.new([29; 32]), chacha_reference([29; 32], 700))
+    for at in [0u64, 1, 7, 8, 63, 64, 65, 200] {
+        for len in [0u64, 1, 7, 8, 9, 63, 64, 65, 130, 500] {
+            let out: Vec<u64> = Vec.filled(len, 0)
+            rng.fill(at, mut out)
+            assert out[..] == all[at..at + len]
+        }
+    }
+}
+
+test "the parallel layout matches the sequential stream" {
+    provide { std.tasks.PoolTasks } {
+        for size in [[0u64, 1 << 14], [3, 1 << 15]] {
+            let (skip, len, data): (u64, u64, Vec<u64>) = (size[0], size[1], [])
+            for i in 0..len { data.push(i) }
+            let (stream, half) = (chacha_reference([29; 32], skip + 4 * len), len / 32)
+            let expected = stream[skip..].to_vec()
+            for i in 0..len { expected[(4 * (i / half) + 1) * half + i % half] = data[i] }
+            assert masked(data, ChaCha12.new([29; 32]), skip) == expected
+        }
+    }
+}
+
+// Lanes that the batch fills completely never draw their words. All later words must still come from their own
+// positions in the stream.
+test "the prepared table matches the sequential stream" {
+    provide { std.tasks.PoolTasks } {
+        // Batches of 4 are shorter than a lane, those of 64 and 256 fill it. The last also narrows the table to 30
+        // columns.
+        for shape in [[4u64, 32], [64, 30], [64, 32], [256, 32]] {
+            let (count, width, inputs): (u64, u64, Vec<[u64; 25]>) = (shape[0], shape[1], [])
+            for i in 0..count { inputs.push([i + 1; 25]) }
+            let .Some(batch) = KeccakBatch.trace(move inputs) else { fail Missing.Value }
+            let t = randomize(move batch, ChaCha12.new([31; 32]), width, [])
+            let (len, stride) = (t.packed.len(), lane_stride(count))
+            let stream = chacha_reference([31; 32], len + 3 * t.masks.len())
+            let packed = stream[..len].to_vec()
+            for j in 0..count { for l in 0..if stride >= 256 { 30 } else { width } { packed[l * stride + j] = t.batch.table[j][l] } }
+            assert t.packed == packed
+            for i in 0..t.masks.len() { assert t.masks[i][..] == stream[len + 3 * i..len + 3 * i + 3] }
+        }
+    }
+}
+
+test "every part but the data is random" {
+    provide { std.tasks.PoolTasks } {
+        for m in 14..=17u64 {
+            let (half, ones) = (1u64 << (m - 5), Vec.filled(1u64 << m, 1u64))
+            let (a, b) = (masked(ones, ChaCha12.new([1; 32]), 0), masked(ones, ChaCha12.new([2; 32]), 0))
+            for lane in 0..64u64 {
+                let k = lane * 2 * half
+                assert a[k..k + half] != b[k..k + half]
+                assert (a[k + half..k + 2 * half] == b[k + half..k + 2 * half]) == (lane % 2 == 0)
+            }
+        }
+    }
+}

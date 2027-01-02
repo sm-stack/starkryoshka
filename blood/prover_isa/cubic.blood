@@ -190,6 +190,7 @@ priv fn karatsuba2(a: Pair, b: Pair) -> Pair {
 }
 
 /// Two sums of products before reduction.
+@derive(Copy)
 pub struct WidePair { priv low: Pair, priv mirror: Pair }
 
 /// Two empty sums.
@@ -206,6 +207,16 @@ pub fn WidePair.product(a: Pair, b: Pair) -> WidePair {
     WidePair {
         low: karatsuba2(a, b)
         mirror: karatsuba2(a.mirrored(), Pair { c: [m.c[0] << 1, m.c[1] << 1, m.c[2] << 1] })
+    }
+}
+
+/// The product of each element with a base element.
+@inline(always)
+pub fn WidePair.scaled(a: Pair, k: simd<u64, 2>) -> WidePair {
+    let (m, n) = (a.mirrored(), mirror2(k) << 1)
+    WidePair {
+        low: Pair { c: [clmul2(a.c[0], k), clmul2(a.c[1], k), clmul2(a.c[2], k)] }
+        mirror: Pair { c: [clmul2(m.c[0], n), clmul2(m.c[1], n), clmul2(m.c[2], n)] }
     }
 }
 
@@ -236,6 +247,7 @@ pub fn WidePair.total(a: WidePair) -> Wide {
 
 /// A fixed extension element as a factor of many pairs. Its quotient factors are precomputed, see
 /// [[quotient_factor]], and sum in Karatsuba's products because they are linear.
+@derive(Copy)
 pub struct Factor { priv low: Pair, priv mirror: Pair }
 
 /// Prepare `f`.
@@ -243,6 +255,14 @@ pub struct Factor { priv low: Pair, priv mirror: Pair }
 pub fn Factor.new(f: [u64; 3]) -> Factor {
     let q = [quotient_factor(f[0]), quotient_factor(f[1]), quotient_factor(f[2])]
     Factor { low: Pair.of(f, f), mirror: Pair.of(q, q) }
+}
+
+/// Prepare `f` for the first side and `g` for the second.
+@inline(always)
+pub fn Factor.of(f: [u64; 3], g: [u64; 3]) -> Factor {
+    let p = [quotient_factor(f[0]), quotient_factor(f[1]), quotient_factor(f[2])]
+    let q = [quotient_factor(g[0]), quotient_factor(g[1]), quotient_factor(g[2])]
+    Factor { low: Pair.of(f, g), mirror: Pair.of(p, q) }
 }
 
 /// `f * a` on each side, reduced.
@@ -258,6 +278,19 @@ pub fn Factor.times(f: Factor, a: Pair) -> Pair {
     }
 }
 
+/// `f * k` for a base element `k` on each side, reduced.
+@inline(always)
+pub fn Factor.scale(f: Factor, k: simd<u64, 2>) -> Pair {
+    let m = mirror2(k)
+    Pair {
+        c: [
+            clmul2(k, f.low.c[0]) ^ fold_mirrored(clmul2(m, f.mirror.c[0])),
+            clmul2(k, f.low.c[1]) ^ fold_mirrored(clmul2(m, f.mirror.c[1])),
+            clmul2(k, f.low.c[2]) ^ fold_mirrored(clmul2(m, f.mirror.c[2])),
+        ]
+    }
+}
+
 /// Fold by a coin: `out[i] = v + coin (v + w)` with v, w the elements 2i and 2i + 1 of `values`.
 @inline(never)
 pub fn fold_pairs(values: [[u64; 3]], coin: Factor, mut out: [[u64; 3]])
@@ -269,6 +302,22 @@ requires values.len() == 2 * out.len() && out.len() % 2 == 0
         let (x, y) = a.xor(coin.times(a.xor(b))).get()
         out[2 * i] = x
         out[2 * i + 1] = y
+    }
+}
+
+/// Fold two rows by a coin: `out[i] = a[i] + coin (a[i] + b[i])`.
+@inline(always)
+pub fn fold_rows(a: [[u64; 3]], b: [[u64; 3]], coin: Factor, mut out: [[u64; 3]]) requires a.len() == out.len() && b.len() == out.len() {
+    for i in 0..out.len() / 2 {
+        let (x, y) = (Pair.load(a, 2 * i), Pair.load(b, 2 * i))
+        let (p, q) = x.xor(coin.times(x.xor(y))).get()
+        out[2 * i] = p
+        out[2 * i + 1] = q
+    }
+    if out.len() % 2 == 1 {
+        let last = out.len() - 1
+        let (x, y) = (Pair.of(a[last], a[last]), Pair.of(b[last], b[last]))
+        out[last] = x.xor(coin.times(x.xor(y))).get().0
     }
 }
 
@@ -355,6 +404,66 @@ requires table.len() == weights.len() && table.len() % 4 == 0
         both = both.xor(WidePair.product(a.xor(b), c.xor(d)))
     }
     [even.total(), both.total()]
+}
+
+/// The unreduced inner product of the sums of two tables and of two others.
+@inline(never)
+pub fn joint_product(a: [[u64; 3]], b: [[u64; 3]], c: [[u64; 3]], d: [[u64; 3]]) -> Wide
+requires a.len() == b.len() && a.len() == c.len() && a.len() == d.len() && a.len() % 2 == 0
+{
+    let sum = WidePair.zero()
+    for i in 0..a.len() / 2 {
+        let (x, y) = (Pair.load(a, 2 * i).xor(Pair.load(b, 2 * i)), Pair.load(c, 2 * i).xor(Pair.load(d, 2 * i)))
+        sum = sum.xor(WidePair.product(x, y))
+    }
+    sum.total()
+}
+
+/// [[pair_messages]] for a table of base words.
+@inline(never)
+pub fn base_messages(words: [u64], weights: [[u64; 3]]) -> [Wide; 2]
+requires words.len() == weights.len() && words.len() % 4 == 0
+{
+    let (even, both) = (WidePair.zero(), WidePair.zero())
+    for i in 0..words.len() / 4 {
+        let a = std.simd.u64x2.from_array([words[4 * i], words[4 * i + 2]])
+        let b = std.simd.u64x2.from_array([words[4 * i + 1], words[4 * i + 3]])
+        let c = Pair.of(weights[4 * i], weights[4 * i + 2])
+        let d = Pair.of(weights[4 * i + 1], weights[4 * i + 3])
+        even = even.xor(WidePair.scaled(c, a))
+        both = both.xor(WidePair.scaled(c.xor(d), a ^ b))
+    }
+    [even.total(), both.total()]
+}
+
+/// [[fold_pairs]] for base words.
+@inline(never)
+pub fn fold_words(words: [u64], coin: Factor, mut out: [[u64; 3]])
+requires words.len() == 2 * out.len() && out.len() % 2 == 0
+{
+    for i in 0..out.len() / 2 {
+        let a = std.simd.u64x2.from_array([words[4 * i], words[4 * i + 2]])
+        let b = std.simd.u64x2.from_array([words[4 * i + 1], words[4 * i + 3]])
+        let p = coin.scale(a ^ b)
+        let (x, y) = Pair { c: [p.c[0] ^ a, p.c[1], p.c[2]] }.get()
+        out[2 * i] = x
+        out[2 * i + 1] = y
+    }
+}
+
+/// Add `k` times a vector of base elements to another.
+@inline(never)
+pub fn add_multiple(values: [u64], k: u64, mut out: [u64]) requires values.len() == out.len() {
+    let (low, mirror) = (std.simd.u64x2.splat(k), std.simd.u64x2.splat(quotient_factor(k)))
+    for i in 0..out.len() / 2 {
+        let v = times_fixed(std.simd.u64x2.load_slice(values, 2 * i), low, mirror)
+        out[2 * i] ^= v.lane(0)
+        out[2 * i + 1] ^= v.lane(1)
+    }
+    if out.len() % 2 == 1 {
+        let last = out.len() - 1
+        out[last] ^= times_fixed(std.simd.u64x2.splat(values[last]), low, mirror).lane(0)
+    }
 }
 
 /// Two extension elements as weights of base words, already mirrored.

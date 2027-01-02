@@ -1,0 +1,137 @@
+/// Retain small base oracles. Large ones keep a Merkle tree over 256-row tiles, so openings only finish and hash
+/// tiles containing queried rows.
+namespace leanpcs
+
+/// Bound retained codewords to 256 MiB.
+const RETAINED_LOG: u64 = 25
+/// An immutable public oracle can afford one more bit when the underlying table is at most 32 MiB.
+const PUBLIC_LOG: u64 = 26
+
+/// A fresh table can only be opened once, so [[open]] consumes it. In particular, an application must never reuse
+/// its private masks for a second commitment. `blood-lint.json` lists it as affine, which forbids copies.
+pub struct Committed<R> { priv words: Vec<u64>, priv tree: leanvm_verifier.Tree<R> }
+
+pub fn Committed.root<R: std.Copy>(c: Committed<R>) -> R { c.tree.root }
+
+/// Commit to `2^16` up to `2^32` words, one more per variable. Fails on another number.
+pub fn commit<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    move words: Vec<u64>,
+) -> Committed<R> needs { leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator } fails { leanvm_verifier.VerifierError } {
+    commit_with_limit<H, S, R>(move words, RETAINED_LOG)?
+}
+
+priv fn commit_with_limit<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    move words: Vec<u64>, limit: u64,
+) -> Committed<R> needs { leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator } fails { leanvm_verifier.VerifierError } {
+    let n = if words.len() == 0 { 0 } else { words.len().trailing_zeros() }
+    if words.len() != 1u64 << n { fail .CommittedSize }
+    let _ = schedule<H, S, R>(n)?
+    let (order, rate) = (HashSuite.leaf_order<H>(), HashSuite.log_inv_rate<H>())
+    let tree = if n + rate <= limit {
+        leanvm_verifier.Tree.build<S, R>(leanvm_verifier.interleave(words, order), LANES, n - 6, rate)?
+    } else {
+        leanvm_verifier.Tree.stream<S, R>(words, order, rate)
+    }
+    Committed { words: move words, tree: move tree }
+}
+
+/// Open a commitment. The caller supplies the claimed evaluation, and the recipient verifies. Fails on a point of
+/// another size and if the work search fails.
+pub fn open<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    move committed: Committed<R>, point: [leanvm_verifier.E], value: leanvm_verifier.E,
+) -> Vec<u8> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    let claim = PcsClaim { root: committed.root(), point: point.to_vec(), value }
+    let proof = try prove_claim<H, S, R>(committed, claim)
+    leanvm_verifier.Tree.release(move committed.tree)
+    proof?
+}
+
+priv fn prove_claim<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    committed: Committed<R>, claim: PcsClaim<R>,
+) -> Vec<u8> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    if committed.words.len().trailing_zeros() != claim.n() { fail .MultilinearSize }
+    let policy = schedule<H, S, R>(claim.n())?
+    let writer = leanvm_verifier.Writer.new<S, R>(HashSuite.claim_seed<H>(claim)?)
+    let points = [leanvm_verifier.PointClaim { point: claim.point.clone(), scale: leanvm_verifier.E.ONE }]
+    leanvm_verifier.Writer.prove<S, R>(move writer, committed.words, points, committed.tree, policy)?
+}
+
+/// Reusable commitment for a completely public, immutable table. There is deliberately no conversion from a
+/// one-shot commitment.
+pub struct PublicTable<R> { priv inner: Committed<R> }
+
+/// Commit to a public table. Fails on a size outside the PCS window.
+pub fn PublicTable.new<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    move words: Vec<u64>,
+) -> PublicTable<R> needs { leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator } fails { leanvm_verifier.VerifierError } {
+    let limit = if words.len() <= 1u64 << 22 { PUBLIC_LOG } else { RETAINED_LOG }
+    PublicTable { inner: commit_with_limit<H, S, R>(move words, limit)? }
+}
+
+pub fn PublicTable.root<R: std.Copy>(t: PublicTable<R>) -> R { t.inner.root() }
+
+pub fn PublicTable.words<R>(t: PublicTable<R>) -> [u64] from { t } { t.inner.words[..] }
+
+/// Open the table at a claim. Fails on a claim about another root or size.
+pub fn PublicTable.open<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    t: PublicTable<R>, claim: PcsClaim<R>,
+) -> Vec<u8> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    if claim.root != t.root() { fail .MerkleRootMismatch }
+    prove_claim<H, S, R>(t.inner, claim)?
+}
+
+/// Consume the private commitment and borrow the reusable public one. The returned view is derived during proving
+/// and never sent on the wire. Fails on claims about other roots or sizes.
+pub fn open_batched<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    move secret: Committed<R>, public: PublicTable<R>, a: PcsClaim<R>, b: PcsClaim<R>,
+) -> leanvm_verifier.Opening needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    let opening = try prove_pair<H, S, R>(secret, public, a, b)
+    leanvm_verifier.Tree.release(move secret.tree)
+    opening?
+}
+
+priv fn prove_pair<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    secret: Committed<R>, public: PublicTable<R>, a: PcsClaim<R>, b: PcsClaim<R>,
+) -> leanvm_verifier.Opening needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    if a.root != secret.root() || b.root != public.root() { fail .MerkleRootMismatch }
+    if a.n() != secret.words.len().trailing_zeros() || b.n() != public.words().len().trailing_zeros() { fail .MultilinearSize }
+    let policy = schedule<H, S, R>(a.n())?
+    let writer = leanvm_verifier.Writer.new<S, R>(batch_seed<H, S, R>(a, b)?)
+    let points = [
+        leanvm_verifier.PointClaim { point: a.point.clone(), scale: leanvm_verifier.E.ONE },
+        leanvm_verifier.PointClaim { point: b.point.clone(), scale: leanvm_verifier.E.ONE },
+    ]
+    leanvm_verifier.Writer.prove_batched<S, R>(
+        move writer, secret.words, secret.tree, public.words(), public.inner.tree, points, policy)?
+}

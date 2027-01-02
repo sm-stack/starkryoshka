@@ -1,0 +1,307 @@
+/// The prover of the incidence sumcheck. A row holds the values of all groups of a word, and two pairs of rows go
+/// through the gate at once.
+namespace gkr_keccak
+
+/// At most this many rows are in memory. Before, every round expands them from the words.
+const EXPANDED_ROWS: u64 = 1 << 18
+/// Windows of an address, each at most eight bits wide, whose products fit in tables.
+const WINDOWS: u64 = 15
+/// Pairs of rows per task, an even number.
+const ROW_PAIRS: u64 = 128
+
+/// The bits that a window reads, as a range of factors, and the group of its product.
+priv fn window(l: Layout, j: u64) -> (u64, u64, u64) {
+    if j == 13 { return (l.dst - 2, l.dst, 21) }
+    if j == 14 { return (l.kind - 2, l.kind, 22) }
+    let range = l.ranges()[j]
+    (range[0], range[1], j)
+}
+
+/// The state of the prover.
+priv struct GateSum {
+    layout: Layout
+    /// By window, and for the byte value last, the product at the values of eight bits.
+    tables: Vec<[[u64; 3]; 256]>
+    shifts: [u64; 16]
+    masks: [u64; 16]
+    groups: [u64; 16]
+    coeff: [[u64; 3]; 12]
+    /// Expand the words once at most this many rows are left.
+    limit: u64
+    /// The challenges so far while there are no rows.
+    point: Vec<[u64; 3]>
+    /// 23 groups and padding.
+    rows: Vec<[[u64; 3]; 24]>
+}
+
+pub fn GateSum.new(f: Factors) -> GateSum {
+    let (l, tables): (Layout, Vec<[[u64; 3]; 256]>) = (f.layout, Vec.filled(16, [ZERO3; 256]))
+    let (shifts, masks, groups): ([u64; 16], [u64; 16], [u64; 16]) = ([0; 16], [0; 16], [0; 16])
+    for j in 0..WINDOWS {
+        let (start, end, group) = window(l, j)
+        shifts[j] = l.bit(start)
+        masks[j] = (1u64 << (end - start)) - 1
+        groups[j] = group
+        tables[j][0] = ONE3
+        let size = 1u64
+        for i in start..end {
+            for x in 0..size {
+                let v = tables[j][x]
+                tables[j][size + x] = mul3(v, f.affine[i][1].limbs())
+                tables[j][x] = mul3(v, f.affine[i][0].limbs())
+            }
+            size *= 2
+        }
+        for x in size..256 { tables[j][x] = tables[j][x % size] }
+    }
+    shifts[15] = l.src
+    masks[15] = 255
+    groups[15] = 20
+    for x in 1..256u64 {
+        let low = x.trailing_zeros()
+        tables[15][x] = add3(tables[15][x & (x - 1)], f.byte[low].limbs())
+    }
+    let coeff = [ZERO3; 12]
+    for i in 0..KINDS { coeff[i] = f.coeff[i].limbs() }
+    GateSum { layout: l, tables: move tables, shifts, masks, groups, coeff, limit: EXPANDED_ROWS, point: [], rows: [] }
+}
+
+/// Add the selectors of a word.
+@inline(always)
+pub fn GateSum.select(t: GateSum, w: u64, weight: [u64; 3], mut row: [[u64; 3]; 24]) {
+    let flags = w >> t.layout.kind
+    if flags == 0 { return }
+    let i = flags.trailing_zeros()
+    if t.layout.factored() {
+        let (a, b) = (13 + i, 16 + (flags >> 3).trailing_zeros())
+        row[a] = add3(row[a], weight)
+        row[b] = add3(row[b], weight)
+    } else {
+        let at = 13 + selector(i)
+        row[at] = add3(row[at], mul3(t.coeff[i], weight))
+    }
+}
+
+/// The row of a single word.
+@inline(always)
+pub fn GateSum.word_row(t: GateSum, w: u64) -> [[u64; 3]; 24] {
+    let row = [ZERO3; 24]
+    for j in 0..16u64 { row[t.groups[j]] = t.tables[j][(w >> t.shifts[j]) & 255] }
+    let flags = w >> t.layout.kind
+    if flags == 0 { return row }
+    let i = flags.trailing_zeros()
+    if t.layout.factored() {
+        row[13 + i] = ONE3
+        row[16 + (flags >> 3).trailing_zeros()] = ONE3
+    } else {
+        row[13 + selector(i)] = t.coeff[i]
+    }
+    row
+}
+
+/// One row folded from consecutive words with an equality kernel. Windows that agree on all words need no products, as
+/// the kernel sums to one.
+pub fn GateSum.row(t: GateSum, words: [u64], weights: [[u64; 3]]) -> [[u64; 3]; 24] {
+    let first = words[0]
+    if words.len() == 1 { return t.word_row(first) }
+    let (row, mixed) = ([ZERO3; 24], 0u64)
+    for w in words { mixed |= w ^ first }
+    for j in 0..16u64 {
+        let (at, shift) = (t.groups[j], t.shifts[j])
+        if (mixed >> shift) & t.masks[j] == 0 {
+            row[at] = t.tables[j][(first >> shift) & 255]
+        } else {
+            let sum = prover_isa.WidePair.zero()
+            for k in 0..words.len() / 2 {
+                let v = prover_isa.Pair.of(
+                    t.tables[j][(words[2 * k] >> shift) & 255], t.tables[j][(words[2 * k + 1] >> shift) & 255])
+                sum = sum.xor(prover_isa.WidePair.product(v, prover_isa.Pair.load(weights, 2 * k)))
+            }
+            row[at] = sum.total().reduce()
+        }
+    }
+    if mixed >> t.layout.kind == 0 {
+        t.select(first, ONE3, mut row)
+    } else {
+        for k in 0..words.len() { t.select(words[k], weights[k], mut row) }
+    }
+    row
+}
+
+/// A polynomial of degree one on each side: its value at zero and its slope.
+@derive(Copy)
+priv struct Line { at: prover_isa.Pair, slope: prover_isa.Pair }
+
+/// Column `i` of two pairs of rows.
+@inline(always)
+priv fn line_of(a: [[u64; 3]; 24], b: [[u64; 3]; 24], c: [[u64; 3]; 24], d: [[u64; 3]; 24], i: u64) -> Line {
+    let at = prover_isa.Pair.of(a[i], c[i])
+    Line { at, slope: at.xor(prover_isa.Pair.of(b[i], d[i])) }
+}
+
+@inline(always)
+priv fn product2(a: Line, b: Line) -> [prover_isa.Pair; 3] {
+    let (low, high) = (prover_isa.WidePair.product(a.at, b.at), prover_isa.WidePair.product(a.slope, b.slope))
+    let all = prover_isa.WidePair.product(a.at.xor(a.slope), b.at.xor(b.slope))
+    [low.reduce(), all.xor(low).xor(high).reduce(), high.reduce()]
+}
+
+@inline(always)
+priv fn product3(a: [prover_isa.Pair; 3], b: Line) -> [prover_isa.Pair; 4] {
+    let (low, high) = (prover_isa.WidePair.product(a[0], b.at), prover_isa.WidePair.product(a[1], b.slope))
+    let all = prover_isa.WidePair.product(a[0].xor(a[1]), b.at.xor(b.slope))
+    [
+        low.reduce(), all.xor(low).xor(high).reduce(), high.xor(prover_isa.WidePair.product(a[2], b.at)).reduce(),
+        prover_isa.WidePair.product(a[2], b.slope).reduce(),
+    ]
+}
+
+@inline(always)
+priv fn product4(a: [prover_isa.Pair; 3], b: [prover_isa.Pair; 3]) -> [prover_isa.Pair; 5] {
+    let (p, q, r) = (
+        prover_isa.WidePair.product(a[0], b[0]), prover_isa.WidePair.product(a[1], b[1]),
+        prover_isa.WidePair.product(a[2], b[2]),
+    )
+    let (pq, pr, qr) = (
+        prover_isa.WidePair.product(a[0].xor(a[1]), b[0].xor(b[1])),
+        prover_isa.WidePair.product(a[0].xor(a[2]), b[0].xor(b[2])),
+        prover_isa.WidePair.product(a[1].xor(a[2]), b[1].xor(b[2])),
+    )
+    [
+        p.reduce(), pq.xor(p).xor(q).reduce(), pr.xor(p).xor(r).xor(q).reduce(), qr.xor(q).xor(r).reduce(), r.reduce(),
+    ]
+}
+
+/// Add a product to unreduced coefficients.
+@inline(always)
+priv fn add_product(mut sums: [prover_isa.WidePair], a: [prover_isa.Pair], b: [prover_isa.Pair]) {
+    for i in 0..a.len() { for j in 0..b.len() { sums[i + j] = sums[i + j].xor(prover_isa.WidePair.product(a[i], b[j])) } }
+}
+
+/// The gate on the lines through `a` and `b`, and through `c` and `d`.
+pub fn GateSum.add_gate(
+    t: GateSum, a: [[u64; 3]; 24], b: [[u64; 3]; 24], c: [[u64; 3]; 24], d: [[u64; 3]; 24],
+    mut sums: [prover_isa.WidePair; 13],
+) {
+    // Which sums of selectors occur at all. Rows of few words have few kinds.
+    let (active, any) = ([false; 7], false)
+    for i in 0..7u64 {
+        let x = [0u64; 3]
+        for k in 0..3u64 { x[k] = a[13 + i][k] | b[13 + i][k] | c[13 + i][k] | d[13 + i][k] }
+        active[i] = !is_zero(x)
+        any = any || active[i]
+    }
+    if !any { return }
+    let none = prover_isa.Pair.of(ZERO3, ZERO3)
+    let flags = [[none; 3]; 7]
+    let (large, width) = (t.layout.factored(), if t.layout.factored() { 3u64 } else { 2 })
+    if large {
+        let (kinds, used) = (active, [false; 7])
+        for i in 0..KINDS {
+            if !kinds[i / 4] || !kinds[3 + i % 4] { continue }
+            let (x, k) = (line_of(a, b, c, d, 16 + i % 4), prover_isa.Pair.of(t.coeff[i], t.coeff[i]))
+            let y = Line { at: prover_isa.WidePair.product(x.at, k).reduce(), slope: prover_isa.WidePair.product(x.slope, k).reduce() }
+            let (term, s) = (product2(line_of(a, b, c, d, 13 + i / 4), y), selector(i))
+            used[s] = true
+            for j in 0..3u64 { flags[s][j] = flags[s][j].xor(term[j]) }
+        }
+        active = used
+    } else {
+        for i in 0..7u64 {
+            let x = line_of(a, b, c, d, 13 + i)
+            flags[i][0] = x.at
+            flags[i][1] = x.slope
+        }
+    }
+    let value = [prover_isa.WidePair.zero(); 7]
+    if active[1] || active[2] {
+        let src = product2(line_of(a, b, c, d, 6), line_of(a, b, c, d, 7))
+        if active[1] { add_product(mut value, src, flags[1][..width]) }
+        if active[2] {
+            let dst = product2(line_of(a, b, c, d, 8), line_of(a, b, c, d, 9))
+            add_product(mut value, product4(src, dst), flags[2][..width])
+        }
+    }
+    if active[3] { add_product(mut value, product2(line_of(a, b, c, d, 7), line_of(a, b, c, d, 9)), flags[3][..width]) }
+    if active[4] { add_product(mut value, product2(line_of(a, b, c, d, 9), line_of(a, b, c, d, 20)), flags[4][..width]) }
+    if active[6] { add_product(mut value, product2(line_of(a, b, c, d, 21), line_of(a, b, c, d, 22)), flags[6][..width]) }
+    let simple = !(active[1] || active[2] || active[3] || active[4] || active[6])
+    let inner = [prover_isa.WidePair.zero(); 10]
+    if active[0] || !simple {
+        let (power, sum) = (product3(product2(line_of(a, b, c, d, 0), line_of(a, b, c, d, 1)), line_of(a, b, c, d, 2)), [none; 7])
+        for i in 0..width { sum[i] = flags[0][i] }
+        if simple {
+            add_product(mut inner, power, sum[..width])
+        } else {
+            for i in 0..4 + width { sum[i] = value[i].reduce().xor(sum[i]) }
+            add_product(mut inner, power, sum[..4 + width])
+        }
+    }
+    if active[5] {
+        let output = product3(product2(line_of(a, b, c, d, 10), line_of(a, b, c, d, 11)), line_of(a, b, c, d, 12))
+        add_product(mut inner, output, flags[5][..width])
+    }
+    let (reduced, size) = ([none; 10], if simple { 3 + width } else { 7 + width })
+    for i in 0..size { reduced[i] = inner[i].reduce() }
+    let slot = product3(product2(line_of(a, b, c, d, 3), line_of(a, b, c, d, 4)), line_of(a, b, c, d, 5))
+    add_product(mut sums, reduced[..size], slot)
+}
+
+/// The coefficients of the next round.
+pub fn GateSum.round(t: GateSum, words: [u64]) -> [[u64; 3]; 13] needs { std.tasks.Tasks } {
+    let streaming = t.rows.len() == 0
+    let (width, weights) = (1u64 << t.point.len(), kernel(t.point))
+    let pairs = (if streaming { words.len() / width } else { t.rows.len() }) / 2
+    let parts: Vec<[[u64; 3]; 13]> = Vec.filled((pairs + ROW_PAIRS - 1) / ROW_PAIRS, [ZERO3; 13])
+    let weights_ = weights[..]
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut out =>
+        let sums = [prover_isa.WidePair.zero(); 13]
+        for i in 0..(std.num.min(ROW_PAIRS, pairs - k * ROW_PAIRS) + 1) / 2 {
+            let at = 2 * (k * ROW_PAIRS + 2 * i)
+            if streaming {
+                let (part, used) = (words[at * width..(at + 4) * width], 0u64)
+                for w in part { used |= w }
+                if used == 0 { continue }
+                t.add_gate(
+                    t.row(part[..width], weights_), t.row(part[width..2 * width], weights_),
+                    t.row(part[2 * width..3 * width], weights_), t.row(part[3 * width..], weights_), mut sums)
+            } else if at + 2 < t.rows.len() {
+                t.add_gate(t.rows[at], t.rows[at + 1], t.rows[at + 2], t.rows[at + 3], mut sums)
+            } else {
+                t.add_gate(t.rows[at], t.rows[at + 1], [ZERO3; 24], [ZERO3; 24], mut sums)
+            }
+        }
+        for i in 0..13u64 { out[0][i] = sums[i].total().reduce() }
+    }
+    let out = [ZERO3; 13]
+    for k in 0..parts.len() { for i in 0..13u64 { out[i] = add3(out[i], parts[k][i]) } }
+    out
+}
+
+/// Fold the rows by a challenge, or expand them once they are few enough. Padding has no active selector, but its
+/// affine factors still take part in every fold.
+pub fn GateSum.fold(mut t: GateSum, words: [u64], r: [u64; 3]) needs { std.tasks.Tasks } {
+    if t.rows.len() == 0 {
+        t.point.push(r)
+        let width = 1u64 << t.point.len()
+        if words.len() / width > t.limit { return }
+        let (weights, rows) = (kernel(t.point), Vec.filled(words.len() / width, [ZERO3; 24]))
+        let weights_ = weights[..]
+        std.tasks.par_for_chunks_mut(mut rows, ROW_PAIRS) { k, mut out =>
+            for i in 0..out.len() {
+                let at = (k * ROW_PAIRS + i) * width
+                out[i] = t.row(words[at..at + width], weights_)
+            }
+        }
+        t.rows = move rows
+        return
+    }
+    let (next, old, coin) = (Vec.filled(t.rows.len() / 2, [ZERO3; 24]), t.rows[..], prover_isa.Factor.new(r))
+    std.tasks.par_for_chunks_mut(mut next, ROW_PAIRS) { k, mut out =>
+        for i in 0..out.len() {
+            let at = 2 * (k * ROW_PAIRS + i)
+            prover_isa.fold_rows(old[at], old[at + 1], coin, mut out[i])
+        }
+    }
+    t.rows = move next
+}

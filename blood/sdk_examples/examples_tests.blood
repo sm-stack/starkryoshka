@@ -1,0 +1,11 @@
+namespace sdk_examples
+
+test "examples" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        sdk_examples.merkle_membership.run()?
+        sdk_examples.shielded_transfer.run()?
+        sdk_examples.pq_signature_verify.run()?
+    }
+}

@@ -1,0 +1,1 @@
+Package { name: "leanpcs", deps: [Dep { name: "prover_isa" }, Dep { name: "field" }, Dep { name: "transcript" }, Dep { name: "leanvm_verifier" }] }

@@ -1,0 +1,378 @@
+/// The instance rounds of a chi sumcheck, over lanes that are folded to single elements.
+///
+/// Five weighted products of neighbours on a cycle have rank four and take two products and a square. With
+/// `x_i = s_i a_i` and `s_(i+1) s_(i+2) = w_i`, which has a solution because every element is a square,
+///
+///     sum w_i a_(i+1) a_(i+2) = (x_0 + x_2)(x_1 + x_4) + (x_3 + x_4)(x_2 + x_3) + x_3^2.
+///
+/// Constants added to the four factors take in the linear terms, up to a multiple of `x_3`.
+namespace gkr_keccak
+
+/// Instances per part.
+const PART: u64 = 256
+/// Parts are joined when they get this short.
+const JOIN: u64 = 16
+
+/// The change of basis of five lanes with nonzero weights.
+@derive(Copy)
+priv struct Cycle {
+    scale: [[u64; 3]; 5]
+    inverse: [[u64; 3]; 5]
+    /// Added to x_0 + x_2, x_3 + x_4, x_1 + x_4 and x_2 + x_3.
+    shift: [[u64; 3]; 4]
+    /// The coefficient of x_3.
+    linear: [u64; 3]
+    constant: [u64; 3]
+}
+
+/// From the weights of a row and their inverses.
+pub fn Cycle.new(w: [[u64; 3]], v: [[u64; 3]]) -> Cycle {
+    let (scale, inverse, m) = ([ZERO3; 5], [ZERO3; 5], [ZERO3; 5])
+    for j in 0..5u64 {
+        let (a, b, c, d, e) = ((j + 4) % 5, (j + 1) % 5, (j + 3) % 5, j, (j + 2) % 5)
+        scale[j] = sqrt3(mul3(mul3(mul3(w[a], w[b]), w[c]), mul3(v[d], v[e])))
+        inverse[j] = sqrt3(mul3(mul3(mul3(v[a], v[b]), v[c]), mul3(w[d], w[e])))
+        m[j] = mul3(add3(w[j], w[c]), inverse[j])
+    }
+    let shift = [m[1], add3(m[0], m[2]), m[0], add3(m[1], m[4])]
+    Cycle {
+        scale, inverse, shift, linear: add3(add3(add3(m[0], m[1]), add3(m[2], m[3])), m[4])
+        constant: add3(mul3(shift[0], shift[2]), mul3(shift[1], shift[3]))
+    }
+}
+
+/// The five lanes from the four factors and x_3.
+priv fn Cycle.lanes(c: Cycle, columns: [[u64; 3]]) -> [[u64; 3]; 5] {
+    let (x, x3) = ([ZERO3; 5], columns[4])
+    x[3] = x3
+    x[4] = add3(add3(columns[1], c.shift[1]), x3)
+    x[2] = add3(add3(columns[3], c.shift[3]), x3)
+    x[0] = add3(add3(columns[0], c.shift[0]), x[2])
+    x[1] = add3(add3(columns[2], c.shift[2]), x[4])
+    for i in 0..5u64 { x[i] = mul3(x[i], c.inverse[i]) }
+    x
+}
+
+/// Some consecutive instances. A row has five columns per lane row, and the linear terms of all cycles.
+priv struct Part { rows: Vec<[[u64; 3]; 26]>, sums: [[u64; 3]; 3] }
+
+priv struct Instances {
+    parts: Vec<Part>
+    /// Buffers of the parts before they were joined, for the next layer.
+    spare: Vec<Part>
+    weights: [[u64; 3]; 25]
+    /// Lane rows before this one keep their lanes, the others are in the basis of their cycle.
+    first: u64
+    cycles: [Cycle; 5]
+    /// Equality weights of the pairs. If `partial`, those of the instances.
+    equality: Vec<[u64; 3]>
+    /// The same for the instances in which all lanes count.
+    head: Vec<[u64; 3]>
+    partial: bool
+    batch: Vec<[u64; 3]>
+    /// Inverses of `batch`. Zero stands for itself.
+    inverses: Vec<[u64; 3]>
+    prefix: [u64; 3]
+}
+
+pub fn Instances.new() -> Instances {
+    let none = [ZERO3; 5]
+    let cycle = Cycle { scale: none, inverse: none, shift: [ZERO3; 4], linear: ZERO3, constant: ZERO3 }
+    Instances {
+        parts: [], spare: [], weights: [ZERO3; 25], first: 0, cycles: [cycle; 5], equality: [], head: [], partial: false, batch: [],
+        inverses: [], prefix: ONE3,
+    }
+}
+
+/// Evaluate the lanes of two states and change their basis.
+@inline(always)
+priv fn Instances.expand(
+    s: Instances, lut: Subsets, scales: [prover_isa.Factor], a: [u64; 25], b: [u64; 25], mut x: [[u64; 3]; 26],
+    mut y: [[u64; 3]; 26],
+) {
+    let linear = prover_isa.WidePair.zero()
+    for row in 0..5u64 {
+        let v: [prover_isa.Pair; 5] = [prover_isa.Pair.of(ZERO3, ZERO3); 5]
+        for i in 0..5u64 { v[i] = prover_isa.Pair.of(lut.eval(a[5 * row + i]), lut.eval(b[5 * row + i])) }
+        if row >= s.first {
+            for i in 0..5u64 { v[i] = scales[5 * row + i].times(v[i]) }
+            let c = s.cycles[row]
+            let (x3, shift) = (v[3], c.shift)
+            linear = linear.xor(prover_isa.WidePair.product(x3, prover_isa.Pair.of(c.linear, c.linear)))
+            v = [
+                v[0].xor(v[2]).xor(prover_isa.Pair.of(shift[0], shift[0])),
+                x3.xor(v[4]).xor(prover_isa.Pair.of(shift[1], shift[1])),
+                v[1].xor(v[4]).xor(prover_isa.Pair.of(shift[2], shift[2])),
+                v[2].xor(x3).xor(prover_isa.Pair.of(shift[3], shift[3])),
+                x3,
+            ]
+        }
+        for i in 0..5u64 {
+            let (p, q) = v[i].get()
+            x[5 * row + i] = p
+            y[5 * row + i] = q
+        }
+    }
+    let (p, q) = linear.reduce().get()
+    x[25] = p
+    y[25] = q
+}
+
+/// Start with the lanes folded by the six challenges of `point`, and lane weights `weights`.
+pub fn Instances.load(
+    mut s: Instances, states: [[u64; 25]], active: u64, batch: [[u64; 3]], weights: [[u64; 3]; 25], point: [leanvm_verifier.E],
+) needs { std.tasks.Tasks, leanvm_verifier.Trace } {
+    s.weights = weights
+    s.partial = active < states.len()
+    let nonzero = true
+    for w in weights { nonzero = nonzero && !is_zero(w) }
+    s.first = if !nonzero { 5 } else if s.partial { 1 } else { 0 }
+    if !nonzero { s.partial = true }
+    let scales: Vec<prover_isa.Factor> = []
+    if nonzero {
+        let v = inverses(weights)
+        for y in 0..5u64 {
+            s.cycles[y] = Cycle.new(weights[5 * y..5 * y + 5], v[5 * y..5 * y + 5])
+            for f in s.cycles[y].scale { scales.push(prover_isa.Factor.new(f)) }
+        }
+    }
+    s.batch = batch.to_vec()
+    s.prefix = ONE3
+    if s.partial {
+        s.equality = kernel(batch)
+        s.head = s.equality.clone()
+        for j in active..s.head.len() { s.head[j] = ZERO3 }
+    } else {
+        s.equality = kernel(batch[1..])
+        let present: Vec<[u64; 3]> = []
+        for p in batch { present.push(if is_zero(p) { ONE3 } else { p }) }
+        s.inverses = inverses(present)
+    }
+    let size = std.num.min(PART, states.len())
+    let parts = move s.spare
+    s.spare = []
+    if parts.len() != states.len() / size {
+        parts = []
+        for _ in 0..states.len() / size { parts.push(Part { rows: Vec.with_capacity<[[u64; 3]; 26]>(size), sums: [ZERO3; 3] }) }
+    }
+    let (lut, scales_) = (Subsets.new(kernel(leanvm_verifier.limbs_of(point))), scales[..])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut out =>
+        out[0].rows.clear()
+        for i in 0..size / 2 {
+            let (x, y) = ([ZERO3; 26], [ZERO3; 26])
+            let at = k * size + 2 * i
+            s.expand(lut, scales_, states[at], states[at + 1], mut x, mut y)
+            out[0].rows.push(x)
+            out[0].rows.push(y)
+        }
+        out[0].sums = s.part_sums(out[0].rows, k * size)
+    }
+    s.parts = move parts
+}
+
+@inline(always)
+priv fn fold_row(a: [[u64; 3]; 26], b: [[u64; 3]; 26], r: prover_isa.Factor) -> [[u64; 3]; 26] {
+    let out = a
+    for c in 0..13u64 {
+        let x = prover_isa.Pair.of(a[2 * c], a[2 * c + 1])
+        let (p, q) = x.xor(r.times(x.xor(prover_isa.Pair.of(b[2 * c], b[2 * c + 1])))).get()
+        out[2 * c] = p
+        out[2 * c + 1] = q
+    }
+    out
+}
+
+@inline(always)
+priv fn difference_row(a: [[u64; 3]; 26], b: [[u64; 3]; 26]) -> [[u64; 3]; 26] {
+    let out = a
+    for c in 0..26u64 { out[c] = add3(a[c], b[c]) }
+    out
+}
+
+/// The quadratic terms of the cycles at two rows.
+@inline(always)
+priv fn cycle_products(x: [[u64; 3]; 26], y: [[u64; 3]; 26], first: u64) -> prover_isa.WidePair {
+    let (sum, root) = (prover_isa.WidePair.zero(), prover_isa.Pair.of(ZERO3, ZERO3))
+    for row in first..5 {
+        for c in 0..2u64 {
+            let p = prover_isa.Pair.of(x[5 * row + c], y[5 * row + c])
+            sum = sum.xor(prover_isa.WidePair.product(p, prover_isa.Pair.of(x[5 * row + 2 + c], y[5 * row + 2 + c])))
+        }
+        root = root.xor(prover_isa.Pair.of(x[5 * row + 4], y[5 * row + 4]))
+    }
+    sum.xor(prover_isa.WidePair.product(root, root))
+}
+
+/// The quadratic terms of all cycles at a row, and for its difference to the next one.
+@inline(always)
+priv fn end_and_lead(a: [[u64; 3]; 26], b: [[u64; 3]; 26]) -> prover_isa.WidePair {
+    let (sum, root) = (prover_isa.WidePair.zero(), prover_isa.Pair.of(ZERO3, ZERO3))
+    for row in 0..5u64 {
+        for c in 0..2u64 {
+            let (i, j) = (5 * row + c, 5 * row + 2 + c)
+            let p = prover_isa.Pair.of(a[i], add3(a[i], b[i]))
+            sum = sum.xor(prover_isa.WidePair.product(p, prover_isa.Pair.of(a[j], add3(a[j], b[j]))))
+        }
+        let i = 5 * row + 4
+        root = root.xor(prover_isa.Pair.of(a[i], add3(a[i], b[i])))
+    }
+    sum.xor(prover_isa.WidePair.product(root, root))
+}
+
+/// The products of lane row 0 at two rows: the sum of the first four, and the last one.
+@inline(always)
+priv fn Instances.open_products(
+    s: Instances, x: [[u64; 3]; 26], y: [[u64; 3]; 26],
+) -> (prover_isa.Pair, prover_isa.Pair) {
+    let (sum, last) = (prover_isa.WidePair.zero(), prover_isa.Pair.of(ZERO3, ZERO3))
+    for i in 0..5u64 {
+        let (j, k, w) = ((i + 1) % 5, (i + 2) % 5, prover_isa.Pair.of(s.weights[i], s.weights[i]))
+        let p = prover_isa.WidePair.product(prover_isa.Pair.of(x[j], y[j]), prover_isa.Pair.of(x[k], y[k])).reduce()
+        let scaled = prover_isa.WidePair.product(p, w)
+        if i < 4 { sum = sum.xor(scaled) } else { last = scaled.reduce() }
+    }
+    (sum.reduce(), last)
+}
+
+/// Linear terms of lane row 0, in the same two sums.
+priv fn Instances.open_linear(s: Instances, x: [[u64; 3]; 26]) -> [[u64; 3]; 2] {
+    let (sum, last) = (prover_isa.Wide.default(), prover_isa.Wide.default())
+    for i in 0..5u64 {
+        let v = prover_isa.Wide.product(add3(x[i], x[(i + 2) % 5]), s.weights[i])
+        if i < 4 { sum = sum.xor(v) } else { last = last.xor(v) }
+    }
+    [sum.reduce(), last.reduce()]
+}
+
+/// The sum over the pairs of a part: of the quadratic at the even row and of its leading coefficient, or the
+/// coefficients of the whole round polynomial if the instance weights are not a product.
+priv fn Instances.part_sums(s: Instances, rows: [[[u64; 3]; 26]], from: u64) -> [[u64; 3]; 3] {
+    if s.partial { return s.partial_sums(rows, from) }
+    let total = prover_isa.WidePair.zero()
+    for i in 0..rows.len() / 2 {
+        let e = s.equality[from / 2 + i]
+        let q = end_and_lead(rows[2 * i], rows[2 * i + 1]).reduce().xor(prover_isa.Pair.of(rows[2 * i][25], ZERO3))
+        total = total.xor(prover_isa.WidePair.product(q, prover_isa.Pair.of(e, e)))
+    }
+    let (constant, quadratic) = total.reduce().get()
+    [constant, quadratic, ZERO3]
+}
+
+priv fn Instances.partial_sums(s: Instances, rows: [[[u64; 3]; 26]], from: u64) -> [[u64; 3]; 3] {
+    let (c0, c2, c3) = (prover_isa.Wide.default(), prover_isa.Wide.default(), prover_isa.Wide.default())
+    let constant = ZERO3
+    for y in s.first..5 { constant = add3(constant, s.cycles[y].constant) }
+    for i in 0..rows.len() / 2 {
+        let (a, b, at) = (rows[2 * i], rows[2 * i + 1], from + 2 * i)
+        let d = difference_row(a, b)
+        let ends = [s.open_linear(a), s.open_linear(b)]
+        let (open, last) = s.open_products(a, b)
+        let (open_lead, last_lead) = s.open_products(d, d)
+        let (p, q) = open.get()
+        let (u, v) = last.get()
+        // Values at 0 and 1 and the leading coefficient, for the lanes that always count and for the others.
+        let values = [[add3(p, ends[0][0]), add3(q, ends[1][0]), open_lead.get().0], [ZERO3; 3]]
+        let head = [s.head[at], s.head[at + 1]]
+        let counted = s.first < 5 && !(is_zero(head[0]) && is_zero(head[1]))
+        if counted {
+            let (m, n) = cycle_products(a, b, s.first).reduce().get()
+            let lead = cycle_products(d, d, s.first).reduce().get().0
+            values[1] = [
+                add3(add3(m, add3(a[25], constant)), add3(u, ends[0][1])), add3(add3(n, add3(b[25], constant)), add3(v, ends[1][1])),
+                add3(lead, last_lead.get().0),
+            ]
+        }
+        for t in 0..if counted { 2u64 } else { 1 } {
+            let (e, f) = if t == 0 { (s.equality[at], s.equality[at + 1]) } else { (head[0], head[1]) }
+            let de = add3(e, f)
+            let (low, high, lead) = (values[t][0], values[t][1], values[t][2])
+            c0 = c0.xor(prover_isa.Wide.product(e, low))
+            c3 = c3.xor(prover_isa.Wide.product(de, lead))
+            c2 = c2.xor(prover_isa.Wide.product(e, lead)).xor(prover_isa.Wide.product(de, add3(add3(low, high), lead)))
+        }
+    }
+    [c0.reduce(), c2.reduce(), c3.reduce()]
+}
+
+/// Fold every part, then add up the next round.
+priv fn Instances.fold(mut s: Instances, r: [u64; 3]) needs { std.tasks.Tasks } {
+    if s.partial {
+        s.equality = leanvm_verifier.fold(s.equality, r)
+        s.head = leanvm_verifier.fold(s.head, r)
+    } else {
+        s.equality = halve(s.equality)
+    }
+    let parts = move s.parts
+    s.parts = []
+    let (factor, len) = (prover_isa.Factor.new(r), parts[0].rows.len() / 2)
+    let join = parts.len() > 1 && len <= JOIN
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut out =>
+        for i in 0..len { out[0].rows[i] = fold_row(out[0].rows[2 * i], out[0].rows[2 * i + 1], factor) }
+        out[0].rows.truncate(len)
+        if !join && len > 1 { out[0].sums = s.part_sums(out[0].rows, k * len) }
+    }
+    if join {
+        let all = Part { rows: Vec.with_capacity(len * parts.len()), sums: [ZERO3; 3] }
+        for p in parts { all.rows.append_copy(p.rows) }
+        all.sums = s.part_sums(all.rows, 0)
+        s.spare = move parts
+        s.parts = [move all]
+        return
+    }
+    s.parts = move parts
+}
+
+/// Coefficients of round `i`, the linear one left out. `claim` is the sum of its values at 0 and 1.
+pub fn Instances.round(mut s: Instances, i: u64, claim: [u64; 3]) -> [[u64; 3]; 3] {
+    let total = [ZERO3; 3]
+    for p in s.parts { for j in 0..3u64 { total[j] = add3(total[j], p.sums[j]) } }
+    if s.partial { return total }
+    // The equality weight of this variable and of the earlier ones are factors of the round polynomial.
+    let (p, a, c) = (s.batch[i], total[0], total[1])
+    for y in 0..5u64 { a = add3(a, s.cycles[y].constant) }
+    let complement = add3(p, ONE3)
+    let scale = mul3(s.prefix, complement)
+    // claim = prefix ((1 + p) q(0) + p q(1)), and the polynomial is prefix (1 + p + X) (a + slope X + c X^2).
+    let c0 = mul3(scale, a)
+    let odd = if is_zero(p) { mul3(s.prefix, s.odd_sum()) } else { mul3(add3(claim, c0), s.inverses[i]) }
+    let slope = add3(odd, mul3(s.prefix, add3(a, c)))
+    [c0, add3(mul3(scale, c), slope), mul3(s.prefix, c)]
+}
+
+/// The weighted quadratic at the odd rows, for a challenge that hides it from the claim.
+priv fn Instances.odd_sum(s: Instances) -> [u64; 3] {
+    let sum = ZERO3
+    for y in 0..5u64 { sum = add3(sum, s.cycles[y].constant) }
+    for k in 0..s.parts.len() {
+        let rows = s.parts[k].rows[..]
+        for i in 0..rows.len() / 2 {
+            let b = rows[2 * i + 1]
+            let q = add3(cycle_products(b, b, 0).reduce().get().0, b[25])
+            sum = add3(sum, mul3(q, s.equality[k * rows.len() / 2 + i]))
+        }
+    }
+    sum
+}
+
+/// Take in the challenge of round `i`.
+pub fn Instances.advance(mut s: Instances, i: u64, r: [u64; 3]) needs { std.tasks.Tasks } {
+    s.prefix = mul3(s.prefix, add3(add3(s.batch[i], ONE3), r))
+    s.fold(r)
+}
+
+/// The five lane rows after the last round: each has its lanes, then their weights.
+pub fn Instances.rows(s: Instances) -> Vec<[[u64; 3]; 10]> {
+    let (row, out): ([[u64; 3]; 26], Vec<[[u64; 3]; 10]>) = (s.parts[0].rows[0], [])
+    let (open, rest) = if s.partial { (s.equality[0], s.head[0]) } else { (s.prefix, s.prefix) }
+    for y in 0..5u64 {
+        let line = [ZERO3; 10]
+        let lanes = [row[5 * y], row[5 * y + 1], row[5 * y + 2], row[5 * y + 3], row[5 * y + 4]]
+        if y >= s.first { lanes = s.cycles[y].lanes(lanes) }
+        for i in 0..5u64 {
+            line[i] = lanes[i]
+            line[5 + i] = mul3(s.weights[5 * y + i], if 5 * y + i < 4 { open } else { rest })
+        }
+        out.push(line)
+    }
+    out
+}

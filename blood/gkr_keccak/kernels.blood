@@ -1,0 +1,205 @@
+/// Arithmetic on prover rows, which hold plain words. The verifier's traced arithmetic stays out of these loops.
+namespace gkr_keccak
+
+const ZERO3: [u64; 3] = [0, 0, 0]
+const ONE3: [u64; 3] = [1, 0, 0]
+
+@inline(always)
+priv fn add3(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2]] }
+
+@inline(always)
+priv fn mul3(a: [u64; 3], b: [u64; 3]) -> [u64; 3] { prover_isa.Wide.product(a, b).reduce() }
+
+@inline(always)
+priv fn square3(a: [u64; 3]) -> [u64; 3] { prover_isa.Wide.square(a).reduce() }
+
+@inline(always)
+priv fn is_zero(a: [u64; 3]) -> bool { a[0] | a[1] | a[2] == 0 }
+
+priv fn inverse3(a: [u64; 3]) -> [u64; 3] needs { leanvm_verifier.Trace } { leanvm_verifier.E.from_limbs(a).inv().limbs() }
+
+/// The square root of one word: bits 2i move to i, and those at 2i + 1 are in front of a factor sqrt(X).
+priv fn root_halves(x: u64) -> (u64, u64) {
+    let halves = [x, x >> 1]
+    for i in 0..2u64 {
+        let v = halves[i] & 0x5555_5555_5555_5555
+        v = (v | (v >> 1)) & 0x3333_3333_3333_3333
+        v = (v | (v >> 2)) & 0x0f0f_0f0f_0f0f_0f0f
+        v = (v | (v >> 4)) & 0x00ff_00ff_00ff_00ff
+        v = (v | (v >> 8)) & 0x0000_ffff_0000_ffff
+        halves[i] = (v | (v >> 16)) & 0xffff_ffff
+    }
+    (halves[0], halves[1])
+}
+
+/// X^(2^63), a square root of X.
+const ROOT_X: u64 = 0xffff_ffff_0000_000a
+
+/// The square root. The one of Y is Y^4 = Y^2 + Y, since Y^8 = Y.
+priv fn sqrt3(a: [u64; 3]) -> [u64; 3] {
+    let s: [u64; 3] = [0; 3]
+    for i in 0..3u64 {
+        let (even, odd) = root_halves(a[i])
+        s[i] = even ^ prover_isa.Wide.scaled([odd, 0, 0], ROOT_X).reduce()[0]
+    }
+    [s[0], s[1] ^ s[2], s[1]]
+}
+
+/// Inverses of nonzero elements, by one inversion.
+priv fn inverses(values: [[u64; 3]]) -> Vec<[u64; 3]> needs { leanvm_verifier.Trace } {
+    let out = Vec.with_capacity<[u64; 3]>(values.len())
+    let total = ONE3
+    for v in values {
+        out.push(total)
+        total = mul3(total, v)
+    }
+    let inverse = inverse3(total)
+    for down in 0..values.len() {
+        let i = values.len() - 1 - down
+        out[i] = mul3(out[i], inverse)
+        inverse = mul3(inverse, values[i])
+    }
+    out
+}
+
+/// The equality table of a point.
+priv fn kernel(point: [[u64; 3]]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } { leanvm_verifier.eq_table(point, ONE3) }
+
+/// Sum out the lowest variable of an equality table.
+priv fn halve(e: [[u64; 3]]) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = Vec.filled(e.len() / 2, ZERO3)
+    for i in 0..out.len() { out[i] = add3(e[2 * i], e[2 * i + 1]) }
+    out
+}
+
+priv fn inner(a: [[u64; 3]], b: [[u64; 3]]) -> [u64; 3] {
+    let sum = prover_isa.Wide.default()
+    for i in 0..std.num.min(a.len(), b.len()) { sum = sum.xor(prover_isa.Wide.product(a[i], b[i])) }
+    sum.reduce()
+}
+
+/// The two halves of a vector of elements, which the sums below keep in two kinds of registers.
+@derive(Copy)
+priv struct Split { low: simd<u64, 2>, high: simd<u64, 2> }
+
+@inline(always)
+pub fn Split.zero() -> Split { Split { low: std.simd.u64x2.splat(0), high: std.simd.u64x2.splat(0) } }
+
+@inline(always)
+pub fn Split.get(a: Split) -> [u64; 3] { [a.low.lane(0), a.low.lane(1), a.high.lane(0)] }
+
+@inline(always)
+pub fn Split.xor(a: Split, b: Split) -> Split { Split { low: a.low ^ b.low, high: a.high ^ b.high } }
+
+/// The sums of every subset of 64 weights, byte by byte.
+priv struct Subsets { at: [[Split; 256]; 8] }
+
+pub fn Subsets.empty() -> Subsets { Subsets { at: [[Split.zero(); 256]; 8] } }
+
+/// Tabulate up to 64 weights. Missing ones count as zero.
+pub fn Subsets.fill(mut t: Subsets, weights: [[u64; 3]]) {
+    for i in 0..8u64 {
+        for b in 0..8u64 {
+            let at = 8 * i + b
+            let w = if at < weights.len() { weights[at] } else { ZERO3 }
+            let v = Split.of(w)
+            let half = 1u64 << b
+            for j in 0..half { t.at[i][(half + j) & 255] = t.at[i][j & 255].xor(v) }
+        }
+    }
+}
+
+pub fn Subsets.new(weights: [[u64; 3]]) -> Subsets {
+    let t = Subsets.empty()
+    t.fill(weights)
+    t
+}
+
+/// The sum of the weights that `word` selects.
+@inline(always)
+pub fn Subsets.at(t: Subsets, word: u64) -> Split {
+    let out = t.at[0][word & 255]
+    for i in 1..8u64 { out = out.xor(t.at[i][(word >> (8 * i)) & 255]) }
+    out
+}
+
+@inline(always)
+pub fn Subsets.eval(t: Subsets, word: u64) -> [u64; 3] { t.at(word).get() }
+
+/// [[Subsets.eval]] of the low 32 bits.
+@inline(always)
+pub fn Subsets.low_half(t: Subsets, word: u64) -> [u64; 3] {
+    let out = t.at[0][word & 255]
+    for i in 1..4u64 { out = out.xor(t.at[i][(word >> (8 * i)) & 255]) }
+    out.get()
+}
+
+@inline(always)
+pub fn Split.of(a: [u64; 3]) -> Split {
+    Split { low: std.simd.u64x2.from_array([a[0], a[1]]), high: std.simd.u64x2.from_array([a[2], 0]) }
+}
+
+/// Weights added up by the bytes of the words that they belong to.
+priv struct Buckets { at: [[Split; 256]; 8] }
+
+pub fn Buckets.new() -> Buckets { Buckets { at: [[Split.zero(); 256]; 8] } }
+
+@inline(always)
+pub fn Buckets.add(mut t: Buckets, word: u64, weight: Split) {
+    for i in 0..8u64 {
+        let b = (word >> (8 * i)) & 255
+        t.at[i][b] = t.at[i][b].xor(weight)
+    }
+}
+
+/// The total weight of the words with each bit set.
+pub fn Buckets.bits(mut t: Buckets) -> [[u64; 3]; 64] {
+    let out = [ZERO3; 64]
+    for i in 0..8u64 {
+        for down in 1..=8u64 {
+            let (bit, sum) = (8 - down, Split.zero())
+            let half = 1u64 << bit
+            for j in 0..half {
+                let v = t.at[i][(half + j) & 255]
+                sum = sum.xor(v)
+                t.at[i][j & 255] = t.at[i][j & 255].xor(v)
+            }
+            out[8 * i + bit] = sum.get()
+        }
+    }
+    out
+}
+
+/// The sum of the weights at every bit position of one word per weight.
+@inline(never)
+priv fn bit_sums(words: [u64], weights: [[u64; 3]]) -> [[u64; 3]; 64] requires words.len() == weights.len() {
+    let t = Buckets.new()
+    for i in 0..words.len() { t.add(words[i], Split.of(weights[i])) }
+    t.bits()
+}
+
+/// [[bit_sums]] of each of the `lanes` first columns of `packed`, which are as long as `weights`, without their end.
+priv fn lane_bits(packed: [u64], stride: u64, lanes: u64, weights: [[u64; 3]]) -> Vec<[[u64; 3]; 64]> needs { std.tasks.Tasks } {
+    let out: Vec<[[u64; 3]; 64]> = Vec.filled(lanes, [ZERO3; 64])
+    std.tasks.par_for_chunks_mut(mut out, 1) { l, mut out =>
+        out[0] = bit_sums(packed[l * stride..l * stride + weights.len()], weights)
+    }
+    out
+}
+
+/// `[1, x, x^2, ...]`.
+priv fn powers3(x: [u64; 3], count: u64) -> Vec<[u64; 3]> {
+    let (out, power) = (Vec.with_capacity<[u64; 3]>(count), ONE3)
+    for _ in 0..count {
+        out.push(power)
+        power = mul3(power, x)
+    }
+    out
+}
+
+/// A table followed by zeros.
+priv fn padded(move table: Vec<[u64; 3]>, len: u64) -> Vec<[u64; 3]> {
+    table.reserve(len - table.len())
+    while table.len() < len { table.push(ZERO3) }
+    table
+}

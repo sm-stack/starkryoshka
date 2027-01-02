@@ -1,0 +1,320 @@
+namespace leanpcs
+
+/// SHAKE proof digests for `n = 16..=20`, independently accepted by lean_pcs_verifier at 67e63be3.
+const PINS: [str; 5] = [
+    "74bb696e88fb4328f1c32bae6a43eaf0bfbadcf7b896160d900a00943c7727087ac002b615d29df4",
+    "202827be47971c09c284c77878c1b37ecfd4003928e20e2cc4c9078b450f6db379c5d0a129e348db",
+    "2222ae8f71aec7eacf748c951d7b51dfbd771ad2b85d2f0296f5b1e4a290c47019a0efb3444fd6d6",
+    "8bb3dbbaf03754bab5b517c6dc9678328c0b4aa10834ed01593520979fc0791d1592a620e7c5433f",
+    "1a42eb37408edf7ae9a0fa4ebdebda3ae4074177918b9ff748255fb0781ddf069553480e7c4bc6a1",
+]
+
+priv fn point_of(n: u64) -> Vec<leanvm_verifier.E> {
+    let out: Vec<leanvm_verifier.E> = []
+    for i in 1..=n { out.push(leanvm_verifier.E.new(i, i + 5, i * i)) }
+    out
+}
+
+@overflow(wrap)
+priv fn multiples(n: u64, factor: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(1u64 << n)
+    for i in 0..1u64 << n { out.push(i * factor) }
+    out
+}
+
+@overflow(wrap)
+priv fn one_added(x: leanvm_verifier.E) -> leanvm_verifier.E {
+    let c = x.limbs()
+    leanvm_verifier.E.new(c[0] ^ 1, c[1], c[2])
+}
+
+priv fn round_trip<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>() needs { std.tasks.Tasks, std.test.Asserts } fails { leanvm_verifier.VerifierError } {
+    provide { leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        for n in 16..=20u64 {
+            let (point, words) = (point_of(n), multiples(n, 0x9064_fd31_a85c_0917))
+            let value = leanvm_verifier.multilinear_eval(leanvm_verifier.base_table(words), point)?
+            let c = commit<H, S, R>(move words)?
+            let claim = PcsClaim { root: c.root(), point: point.clone(), value }
+            let bytes = claim.encode<S, R>()?
+            assert PcsClaim.decode<S, R>(bytes)? == claim
+            assert bytes.len() == 2 + leanvm_verifier.Duplex.root_bytes<S>() + 24 * (claim.n() + 1)
+            for header in [[0u8, 16], [1, 15], [1, 33]] {
+                let bad = bytes.clone()
+                bad[0] = header[0]
+                bad[1] = header[1]
+                assert (try PcsClaim.decode<S, R>(bad)) is .Err(.CommittedSize)
+            }
+            let bad = bytes.clone()
+            let _ = bad.try_remove(2)
+            assert (try PcsClaim.decode<S, R>(bad)) is .Err(.LengthMismatch)
+            let proof = open<H, S, R>(move c, point, value)?
+            if HashSuite.log_inv_rate<H>() == 1 { assert std.enc.hex_str(shake320(proof)) == PINS[n - 16] }
+            let (one, proofs) = ([claim.clone()], [proof.clone()])
+            let statement = pcs_statement<S, R>(one)?
+            verify_statement<H, S, R>(statement, one, proofs)?
+            if n == 16 {
+                let batch = Vec.filled(MAX_PCS_CLAIMS_PER_STATEMENT, claim.clone())
+                let digest = pcs_statement<S, R>(batch)?
+                assert digest != statement
+                verify_statement<H, S, R>(digest, batch, Vec.filled(MAX_PCS_CLAIMS_PER_STATEMENT, proof.clone()))?
+                assert (try verify_statement<H, S, R>(digest, one, proofs)) == .Err(.StatementMismatch)
+            }
+            let many = try verify_statement<H, S, R>(statement, Vec.filled(17, claim.clone()), Vec.filled(17, proof.clone()))
+            assert many == .Err(.StackedClaims)
+            assert (try verify_statement<H, S, R>(statement, [], [])) == .Err(.StackedClaims)
+            assert (try verify_statement<H, S, R>(statement, one, [])) == .Err(.LengthMismatch)
+            let changed = claim.clone()
+            changed.value = one_added(changed.value)
+            assert (try verify<H, S, R>(changed, proof)) is .Err(_)
+            assert pcs_statement<S, R>([claim.clone(), changed.clone()])? != pcs_statement<S, R>([changed.clone(), claim.clone()])?
+            for i in [0u64, proof.len() / 2, proof.len() - 1] {
+                proof[i] ^= 1
+                assert (try verify<H, S, R>(claim, proof)) is .Err(_)
+                proof[i] ^= 1
+            }
+            assert (try verify<H, S, R>(claim, proof[1..])) is .Err(_)
+            proof.push(1)
+            assert (try verify<H, S, R>(claim, proof)) is .Err(_)
+        }
+    }
+}
+
+@timeout(ms: 300000)
+test "default openings" {
+    provide { std.tasks.PoolTasks } {
+        round_trip<Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+    }
+}
+
+@timeout(ms: 300000)
+test "light openings" {
+    provide { std.tasks.PoolTasks } { round_trip<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()? }
+}
+
+@timeout(ms: 300000)
+test "upstream openings" {
+    provide { std.tasks.PoolTasks } { round_trip<Shake256_320, Keccak, [u8; 40]>()? }
+}
+
+test "a public table refuses claims about others" {
+    provide {
+        std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let table = PublicTable.new<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(Vec.filled(1u64 << 16, 0))?
+        let claim = PcsClaim {
+            root: table.root(), point: Vec.filled(17, leanvm_verifier.E.ONE), value: leanvm_verifier.E.ZERO,
+        }
+        let longer = try table.open<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(claim)
+        assert longer == .Err(.MultilinearSize)
+        claim.point.truncate(16)
+        claim.root = leanvm_verifier.hash_leaf(Vec.filled(64, 0u64))
+        let other = try table.open<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(claim)
+        assert other == .Err(.MerkleRootMismatch)
+    }
+}
+
+test "claims are big-endian" {
+    let bytes: Vec<u8> = []
+    for x in [3u64, 2, 1] { bytes.push_u64_be(x) }
+    let x = leanvm_verifier.E.new(1, 2, 3)
+    assert element_bytes(x) == bytes[..] && element_of_bytes(bytes) == x
+    let bad: Vec<u8> = Vec.filled(2 + 32 + 17 * 24, 0)
+    bad[0] = 1
+    bad[1] = 16
+    for i in 2..10u64 { bad[i] = 255 }
+    assert (try PcsClaim.decode<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bad)) is .Err(.DigestEncoding)
+}
+
+// Same closed form as soundcalc/tests/test_leanpcs.py, checked through both deployed suites.
+test "schedules have the closed form" {
+    provide { leanvm_verifier.Trace.Off } {
+        for n in 16..=32u64 {
+            for b in [4u64, 2] {
+                let config = if b == 4 {
+                    schedule<Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(n)?
+                } else {
+                    schedule<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(n)?
+                }
+                let remaining = n
+                for level in 0..config.folds.len() {
+                    remaining -= config.folds[level]
+                    let (rate, size) = (config.log_inv_rates[level], remaining + config.log_inv_rates[level])
+                    if level == 0 {
+                        assert rate == b && size == n - 6 + b
+                    } else {
+                        assert rate == b + 2 + 4 * (level - 1) && size == n - 9 + b - (level - 1)
+                    }
+                }
+            }
+            let _ = schedule<Shake256_320, Keccak, [u8; 40]>(n)?
+        }
+        for n in [0u64, 15, 33] { assert (try schedule<Shake256_320, Keccak, [u8; 40]>(n)) == .Err(.CommittedSize) }
+    }
+}
+
+test "the largest claim" {
+    provide { leanvm_verifier.Trace.Off } {
+        let wire: Vec<u8> = Vec.filled(2 + 32 + 33 * 24, 0)
+        wire[0] = 1
+        wire[1] = 32
+        wire[34] = 0x80
+        wire[35 + 24] = 1
+        wire[wire.len() - 1] = 7
+        let claim = PcsClaim.decode<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(wire)?
+        assert claim.point[0] == leanvm_verifier.E.new(0, 0, 1u64 << 63)
+        assert claim.point[1] == leanvm_verifier.E.new(0, 0, 1u64 << 48)
+        assert claim.value == leanvm_verifier.E.new(7, 0, 0)
+        assert claim.encode<leanvm_verifier.Sponge, transcript.poseidon2.Digest>()? == wire
+        let config = schedule<Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(32)?
+        assert config.folds[..] == [6u64, 5, 5, 5, 5, 5]
+    }
+}
+
+// A constant novel polynomial per lane produces exactly the same row on every coset. Compare the actual
+// accelerated tree with the scalar hash.
+test "ascending lanes reach the first absorption" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        let (row, words): (Vec<u64>, Vec<u64>) = ([], Vec.filled(1u64 << 16, 0))
+        for lane in 0..64u64 {
+            row.push(lane + 1)
+            words[lane << 10] = lane + 1
+        }
+        let root = leanvm_verifier.hash_leaf(row)
+        for _ in 0..12u64 { root = leanvm_verifier.hash_pair(root, root) }
+        assert commit<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(words.clone())?.root() == root
+        for _ in 0..2u64 { root = leanvm_verifier.hash_pair(root, root) }
+        assert commit<Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move words)?.root() == root
+    }
+}
+
+priv fn claim_at(
+    root: transcript.poseidon2.Digest, p: u64, table: [u64],
+) -> PcsClaim<transcript.poseidon2.Digest> needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let point: Vec<leanvm_verifier.E> = []
+    for i in 1..=16u64 { point.push(leanvm_verifier.E.new(i, p, i * p)) }
+    let value = leanvm_verifier.multilinear_eval(leanvm_verifier.base_table(table), point)?
+    PcsClaim { root, point: move point, value }
+}
+
+priv fn pair_check(
+    a: PcsClaim<transcript.poseidon2.Digest>, b: PcsClaim<transcript.poseidon2.Digest>, proof: [u8],
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    verify_batched<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(a, b, proof)?
+}
+
+test "a paired opening authenticates both base oracles" {
+    provide {
+        std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let (left, right) = (multiples(16, 117), multiples(16, 391))
+        let secret = commit<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(left.clone())?
+        let public = PublicTable.new<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(right.clone())?
+        let a = claim_at(secret.root(), 47, left)?
+        let b = claim_at(public.root(), 61, right)?
+        let opening = open_batched<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move secret, public, a, b)?
+        let proof = opening.bytes.clone()
+        pair_check(a, b, proof)?
+        assert proof[..24] == claim_at(a.root, 61, left)?.value.to_bytes()
+        assert proof[24..48] == claim_at(b.root, 47, right)?.value.to_bytes()
+        let wrong = b.clone()
+        wrong.root = a.root
+        assert (try pair_check(a, wrong, proof)) is .Err(_)
+        let wrong = b.clone()
+        wrong.point.truncate(15)
+        assert (try pair_check(a, wrong, proof)) == .Err(.MultilinearSize)
+        // The back cursor reads both multiproofs in order. Count missing siblings independently, including
+        // repeated positions.
+        let nodes = opening.view_.queries.clone()
+        nodes.sort()
+        nodes.dedup()
+        let bytes = 512 * nodes.len()
+        for _ in 0..12u64 {
+            for i in nodes { if !nodes.contains(i ^ 1) { bytes += 32 } }
+            for k in 0..nodes.len() { nodes[k] /= 2 }
+            nodes.dedup()
+        }
+        for offset in [proof.len() - 1, proof.len() - 1 - bytes] {
+            proof[offset] ^= 1
+            assert (try pair_check(a, b, proof)) == .Err(.MerkleRootMismatch)
+            proof[offset] ^= 1
+        }
+    }
+}
+
+priv fn compare_oracles<
+    H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>() needs { std.tasks.Tasks, std.test.Asserts } fails { leanvm_verifier.VerifierError } {
+    provide { leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        let words = multiples(16, 0xacc3_190a_4092_45c7)
+        let retained = commit<H, S, R>(words.clone())?
+        let streamed = commit_with_limit<H, S, R>(words.clone(), 0)?
+        assert retained.tree.streamed is .None && streamed.tree.streamed is .Some(_) && streamed.tree.table.len() == 0
+        assert streamed.root() == retained.root()
+        // Exercise every coset, duplicate positions, adjacent siblings, non-adjacent tiles, and both sides of the
+        // coset boundary.
+        let end = retained.tree.table.len() / 64
+        let spread: Vec<u64> = []
+        for i in 0..end {
+            if i % 37 == 0 { spread.push(i) }
+        }
+        spread.reverse()
+        for queries in [move spread, [end - 1, 1, 0, 255, 256, 256, 1023, 1024], [end - 1]] {
+            let (expected, actual): (Vec<u8>, Vec<u8>) = ([], [])
+            retained.tree.open_words<S, R>(words, queries, mut expected)?
+            streamed.tree.open_words<S, R>(words, queries, mut actual)?
+            assert actual == expected
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "tiled commitments and multiproofs match" {
+    provide { std.tasks.PoolTasks } {
+        compare_oracles<Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+        compare_oracles<Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+        compare_oracles<Shake256_320, Keccak, [u8; 40]>()?
+    }
+}
+
+test "paired hashes match scalar padding" {
+    for width in [1u64, 16, 17, 18, 34, 64, 96] {
+        let words = multiples(10, 0x9064_fd31_a85c_0917)
+        let leaves = leanvm_verifier.Duplex.leaves_x8<Keccak>(words[..8 * width], width)
+        let nodes: Vec<[u8; 40]> = []
+        for i in 0..8u64 {
+            assert leaves[i] == leanvm_verifier.Duplex.leaf<Keccak>(words[i * width..(i + 1) * width])
+            nodes.push(leaves[i])
+        }
+        for i in 0..8u64 {
+            let other = leaves[i]
+            for j in 0..40u64 { other[j] ^= 0x5a }
+            nodes.push(other)
+        }
+        let parents = leanvm_verifier.Duplex.pairs_x8<Keccak>(nodes)
+        for i in 0..8u64 { assert parents[i] == leanvm_verifier.Duplex.pair<Keccak>(nodes[2 * i], nodes[2 * i + 1]) }
+    }
+}
+
+test "the minimum nonce and the next challenges match a scalar search" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.NonceFinder.Cpu } {
+        for pending in 0..=4u64 {
+            let start = Keccak.seeded([0x53; 40])
+            for i in 0..pending { start.observe(leanvm_verifier.E.new(i, i + 1, 2 * i)) }
+            for mask in [0u64, 7, 0x7fff] {
+                let fast = start.fork()
+                let winner = leanvm_verifier.grind(mut fast, mask)
+                let (i, slow) = (0u64, start.fork())
+                while slow.absorb_nonce(leanvm_verifier.E.new(i, 0, 0)) & mask != 0 {
+                    i += 1
+                    slow = start.fork()
+                }
+                assert winner == .Some(leanvm_verifier.E.new(i, 0, 0))
+                assert fast.sample() == slow.sample()
+                assert fast.sample() == slow.sample()
+            }
+        }
+    }
+}

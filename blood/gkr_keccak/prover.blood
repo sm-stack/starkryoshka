@@ -1,0 +1,274 @@
+/// Masked commitments, the checks that admit a proof, and proof construction.
+namespace gkr_keccak
+
+/// Failure during proof construction.
+@derive(Copy, Eq, Show)
+pub enum ProverError {
+    /// Public and private inputs are inconsistent.
+    Witness
+    /// Operating-system randomness unavailable.
+    Entropy
+    /// Arithmetic or opening failure.
+    Protocol(leanvm_verifier.VerifierError)
+}
+
+/// The prover's end of the transcript.
+priv struct Sender { stream: Vec<leanvm_verifier.E> }
+
+impl Channel for Sender {
+    fn exchange(mut c: Sender, mut values: [leanvm_verifier.E]) fails { leanvm_verifier.VerifierError } {
+        for x in values { c.stream.push(x) }
+    }
+}
+
+/// The full layout of Theorem 1: of four parts of every table, the second holds data and the others are random. `at`
+/// is the next position in the random stream, which moves over all words of the layout.
+priv fn masked(data: [u64], rng: ChaCha12, at: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let len = std.num.max(data.len(), 1u64 << 14)
+    let out: Vec<u64> = Vec.filled(4 * len, 0)
+    let half = len / 32
+    let size = std.num.min(half, 1u64 << 12)
+    std.tasks.par_for_chunks_mut(mut out, size) { i, mut chunk =>
+        let (part, offset) = (i * size / half, i * size % half)
+        if part % 4 == 1 {
+            let from = part / 4 * half + offset
+            if from < data.len() { let _ = std.slice.copy_from(mut chunk, data[from..from + size]) }
+        } else {
+            rng.fill(at + i * size, mut chunk)
+        }
+    }
+    out
+}
+
+/// A commitment to a masked table, and what the prover keeps of it.
+priv struct Prepared<R> { committed: leanpcs.Committed<R>, tables: Tables }
+
+/// The random parts of a table: the packed table itself, and the masks with the products of `products`.
+priv fn randomize(
+    move batch: KeccakBatch, rng: ChaCha12, width: u64, products: [[u64; 3]],
+) -> Tables needs { std.tasks.Tasks } {
+    let count = batch.table.len()
+    let stride = lane_stride(count)
+    let len = packed_len(stride)
+    let (packed, used): (Vec<u64>, u64) = (Vec.filled(len, 0), if stride >= 256 { 30 } else { width })
+    let rows = batch.table[..]
+    std.tasks.par_for_chunks_mut(mut packed, stride) { l, mut lane =>
+        if l >= used || count < stride { rng.fill(l * stride, mut lane) }
+        if l < used { for j in 0..count { lane[j] = rows[j][l] } }
+    }
+    let size = len / (if half_share(log2(len)) { 8 } else { 2 })
+    let masks: Vec<[u64; 3]> = Vec.filled(2 * size, ZERO3)
+    std.tasks.par_for_chunks_mut(mut masks, RUN) { k, mut out =>
+        let words: [u64; 3072] = [0; 3072]
+        rng.fill(len + 3 * RUN * k, mut words)
+        for i in 0..out.len() { out[i] = [words[3 * i], words[3 * i + 1], words[3 * i + 2]] }
+    }
+    for t in products { masks[t[2]] = mul3(masks[t[0]], masks[t[1]]) }
+    Tables { masks: move masks, packed: move packed, batch: move batch }
+}
+
+/// The table and its masks in their physical order. Parity selects M or Z in each limb block and an instance bit in
+/// witness blocks. With `domain`, extra row bits go just below the quadrant selectors. Fails if it is too small.
+pub fn Tables.arrange(t: Tables, domain: Option<u64>) -> Vec<u64> needs { std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let half = half_share(log2(t.packed.len()))
+    let (size, blocks) = (t.masks.len() / 2, if half { 8u64 } else { 4 })
+    let (old, per_block) = (2 * size * blocks / 32, 32 / blocks)
+    let row = old
+    if domain is .Some(n) { row = 1u64 << (n - 7) }
+    require(row >= old, .CommittedSize)?
+    let words: Vec<u64> = Vec.filled(32 * row, 0)
+    std.tasks.par_for_chunks_mut(mut words, row) { k, mut out =>
+        let (block, from) = (block_index(half, k / per_block), k % per_block * old)
+        if block < 4 {
+            let _ = std.slice.copy_from(mut out[..old], t.packed[2 * size * block + from..2 * size * block + from + old])
+        } else if block < 7 {
+            for i in 0..old / 2 {
+                out[2 * i] = t.masks[from / 2 + i][block - 4]
+                out[2 * i + 1] = t.masks[size + from / 2 + i][block - 4]
+            }
+        }
+    }
+    words
+}
+
+/// Mask and commit to a batch. `width` lanes of a small table hold data.
+priv fn prepare<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R>,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    move batch: KeccakBatch, seed: [u8; 32], width: u64, products: [[u64; 3]], domain: Option<u64>,
+) -> Prepared<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator,
+} fails { leanvm_verifier.VerifierError } {
+    let rng = ChaCha12.new(seed)
+    let tables = randomize(move batch, rng, width, products)
+    let words = tables.arrange(domain)?
+    let layout = masked(words, rng, tables.packed.len() + 3 * tables.masks.len())
+    words = []
+    Prepared { committed: leanpcs.commit<H, S, R>(move layout)?, tables: move tables }
+}
+
+/// The transcript coins of the six lane rounds of an opening.
+priv fn lane_coins<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy,
+>(
+    claim: leanpcs.PcsClaim<R>, opening: [u8],
+) -> [leanvm_verifier.E; 6] needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let t = leanvm_verifier.Transcript.seeded<S, R>(opening, leanpcs.HashSuite.claim_seed<H>(claim)?)
+    let coins = [zero(); 6]
+    for i in 0..6u64 {
+        let _ = t.next_scalar()?
+        let _ = t.next_scalar()?
+        coins[i] = t.sample()
+    }
+    coins
+}
+
+/// Open the one claim that a reduction left, and check that the opening reveals nothing else.
+priv fn finish_proof<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    move committed: leanpcs.Committed<R>, claim: leanpcs.PcsClaim<R>, move stream: Vec<leanvm_verifier.E>,
+) -> Proof<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    let n = claim.point.len()
+    let config = leanpcs.schedule<H, S, R>(n)?
+    require(config.folds[0] == 6 && config.fold_grind[0] == 0, .WhirShape)?
+    let root = claim.root
+    let opening = leanpcs.open<H, S, R>(move committed, claim.point, claim.value)?
+    require(lane_guard(claim.point[n - 6..], lane_coins<H, S, R>(claim, opening)?), .MaskRank)?
+    Proof { root, stream: move stream, opening: move opening }
+}
+
+/// Prove a membership statement about a batch with the randomness of `seed`. Never use a seed twice.
+priv fn build<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    s: Statement, move batch: KeccakBatch, seed: [u8; 32],
+) -> Proof<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    let p = prepare<H, S, R>(move batch, seed, 30, membership_triples(), .None)?
+    let out = reduce<H, S, R, Sender>(s, p.committed.root(), Sender { stream: [] }, move p.tables)?
+    finish_proof<H, S, R>(move p.committed, out.claim, move out.io.stream)?
+}
+
+/// Fresh private randomness.
+priv fn fresh_seed() -> [u8; 32] needs { std.sys.Random } fails { ProverError } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail .Entropy }
+    let seed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_from(mut seed, bytes)
+    seed
+}
+
+/// Generate an experimental membership proof with fresh private randomness. See the conditional simulation argument in
+/// the Rust crate's README. Use synthetic inputs only. Fails on malformed witnesses, randomness failures and protocol
+/// errors.
+pub fn prove<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    s: Statement, w: Secret,
+) -> Proof<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { ProverError } {
+    let .Some(batch) = KeccakBatch.membership(s, w) else { fail .Witness }
+    let traced = move batch
+    let seed = fresh_seed()?
+    build<H, S, R>(s, move traced, seed) catch { e => fail .Protocol(e) }
+}
+
+/// The image of a unit vector under WHIR's six (constant, quadratic) messages and the complete contraction to the
+/// second oracle.
+priv fn lane_column(unit: u64, p: [[u64; 3]], coins: [[u64; 3]]) -> [[u64; 3]; 13] needs { std.tasks.Tasks } {
+    let (out, scale, lane) = ([ZERO3; 13], ONE3, unit)
+    let weights = kernel(p)
+    for j in 0..coins.len() {
+        let (even, r) = (lane % 2 == 0, coins[j])
+        lane >>= 1
+        let (a, b) = (weights[2 * lane], weights[2 * lane + 1])
+        if even { out[2 * j] = mul3(scale, a) }
+        out[2 * j + 1] = mul3(scale, add3(a, b))
+        scale = mul3(scale, if even { add3(ONE3, r) } else { r })
+        for i in 0..weights.len() / 2 {
+            weights[i] = add3(weights[2 * i], mul3(r, add3(weights[2 * i], weights[2 * i + 1])))
+        }
+        weights.truncate(weights.len() / 2)
+    }
+    out[12] = scale
+    out
+}
+
+/// Whether the random lanes hide the first messages of the opening.
+priv fn lane_guard(
+    lane: [leanvm_verifier.E], coins: [leanvm_verifier.E; 6],
+) -> bool needs { leanvm_verifier.Trace, std.tasks.Tasks } {
+    if lane[0] != zero() { return false }
+    for c in coins { if c == zero() { return false } }
+    let (p, r, e) = (leanvm_verifier.limbs_of(lane), leanvm_verifier.limbs_of(coins), Echelon.new(18))
+    for half in 0..32u64 {
+        let (v, row): ([[u64; 3]; 13], Vec<u64>) = (lane_column(2 * half + 1, p, r), [])
+        for j in 1..=6u64 { for x in v[2 * j] { row.push(x) } }
+        let _ = e.extend(move row)
+    }
+    e.rank == 18
+}
+
+/// Preserve the entire second row contraction in each lane, including all three K components. A common K-linear
+/// odd-lane correction then preserves both this condition and every queried RS evaluation.
+priv fn batch_guard(
+    masked: [leanvm_verifier.E], index: [leanvm_verifier.E], view_: leanvm_verifier.OpeningView,
+) -> bool needs { leanvm_verifier.Trace, std.tasks.Tasks } {
+    let split = masked.len() - 6
+    let lane = masked[split..]
+    if masked[split - 1] != one() || index[split - 1] != zero() || !lane_guard(lane, view_.coins) { return false }
+    for i in 0..6u64 {
+        if lane[i] == one() || add3(lane[i].limbs(), view_.coins[i].limbs()) == ONE3 { return false }
+    }
+    pad_rank(index[..split - 1], view_.queries)
+}
+
+/// Multiply by `X + shift` in the normalized novel basis A_i, where A_0 = X and
+/// `A_i^2 = A_i + (root[i+1] / root[i]^2) A_(i+1)`. X propagates a carry through the trailing one bits.
+priv fn linear_factor(poly: [u64], shift: u64, carries: [u64]) -> Vec<u64> needs { leanvm_verifier.Trace } {
+    let next: Vec<u64> = Vec.filled(poly.len() + 1, 0)
+    prover_isa.add_multiple(poly, shift, mut next[..poly.len()])
+    for j in 0..poly.len() {
+        for bit in 0..std.num.min((~j).trailing_zeros() + 1, carries.len()) {
+            let at = ((j >> bit) | 1) << bit
+            next[at] ^= leanvm_verifier.K.new(carries[bit]).mul(leanvm_verifier.K.new(poly[j])).limb()
+        }
+    }
+    next
+}
+
+/// Whether the free rows can move the opened value without moving any queried row. Distinct RS rows are independent on
+/// the first t coefficients. P, XP, X^2 P for P = product(X + query) vanish on every query. Certify that their three
+/// evaluations span E on the free rows.
+priv fn pad_rank(point: [leanvm_verifier.E], queries: [u64]) -> bool needs { leanvm_verifier.Trace, std.tasks.Tasks } {
+    if queries.len() + 3 > 1u64 << point.len() { return false }
+    let (weights, e) = (kernel(leanvm_verifier.limbs_of(point)), Echelon.new(3))
+    for poly in pad_polynomials(point.len(), queries) {
+        let value = prover_isa.Wide.default()
+        for i in 0..poly.len() { value = value.xor(prover_isa.Wide.scaled(weights[i], poly[i])) }
+        let _ = e.extend(value.reduce()[..].to_vec())
+    }
+    e.rank == 3
+}
+
+/// P, X P and X^2 P.
+priv fn pad_polynomials(log: u64, queries: [u64]) -> Vec<Vec<u64>> needs { leanvm_verifier.Trace } {
+    let (roots, carries): (Vec<leanvm_verifier.K>, Vec<u64>) = (leanvm_verifier.subspace_roots(log), [1])
+    for i in 0..roots.len() - 1 {
+        let last = leanvm_verifier.K.new(carries[i])
+        carries.push(last.mul(roots[i + 1]).mul(roots[i].square().inv()).limb())
+    }
+    let poly: Vec<u64> = [1]
+    for q in queries { poly = linear_factor(poly, q, carries) }
+    let linear = linear_factor(poly, 0, carries)
+    let quadratic = linear_factor(linear, 0, carries)
+    [move poly, move linear, move quadratic]
+}

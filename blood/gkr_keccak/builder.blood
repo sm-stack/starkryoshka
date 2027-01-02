@@ -1,0 +1,478 @@
+/// Typed binary circuits. Handles belong to one builder.
+namespace gkr_keccak
+
+/// A packed word, with bit zero least significant.
+@derive(Copy)
+pub struct Word64 { priv builder: u64, priv id: u64 }
+
+/// One private Boolean, broadcast to all 64 bits.
+@derive(Copy)
+pub struct Bit { priv word: Word64 }
+
+/// An opcode over registers. A digest takes four consecutive ones.
+priv enum Op {
+    Private
+    Bit
+    Public
+    Constant(u64)
+    /// The permutation, with all its outputs or only the first four.
+    Permute { ids: [u64; 25], full: bool }
+    /// The XOR of a literal and bit ranges, each `[register, from, to, length]`.
+    Pack { parts: Vec<[u64; 4]>, literal: u64 }
+    Extract(u64, u64)
+    Hash { mode: KeccakMode, input: Vec<u64> }
+    Select(u64, u64, u64)
+    Xor(u64, u64, u64)
+    Add(u64, u64)
+    Difference(u64, u64)
+    Equal(u64, u64)
+}
+
+/// The registers that an opcode defines.
+priv fn op_width(op: Op) -> u64 {
+    match op {
+        .Equal(_, _) => 0
+        .Hash { .. } => 4
+        .Permute { full, .. } => if full { 25 } else { 4 }
+        .Add(_, _) => 3
+        _ => 1
+    }
+}
+
+/// Construction error.
+@derive(Copy, Eq, Show)
+pub enum BuildError {
+    /// Foreign handle, invalid depth, mismatched path or oversized hash.
+    Invalid
+    /// The circuit exceeds the fixed witness or constraint budget.
+    Capacity
+}
+
+/// Straight-line circuit builder. Errors are reported at compilation.
+pub struct CircuitBuilder { priv id: u64, priv next: u64, priv invalid: bool, priv ops: Vec<Op> }
+
+/// Start an empty circuit.
+pub fn CircuitBuilder.new() -> CircuitBuilder {
+    // Blood has no global counter. The list allocates, and no thread sees the same count of allocations twice.
+    let ops: Vec<Op> = Vec.with_capacity(16)
+    let id = std.perf.now_ns().rotate_left(24) ^ std.perf.heap_allocs()
+    CircuitBuilder { id, next: 0, invalid: false, ops: move ops }
+}
+
+/// Append an opcode. Returns its first register.
+priv fn emit(mut c: CircuitBuilder, move op: Op) -> Word64 {
+    let word = Word64 { builder: c.id, id: c.next }
+    c.next += op_width(op)
+    c.ops.push(move op)
+    word
+}
+
+/// The register of a word, which has to come from this builder.
+priv fn register(mut c: CircuitBuilder, w: Word64) -> u64 {
+    if w.builder != c.id { c.invalid = true }
+    w.id
+}
+
+priv fn registers(mut c: CircuitBuilder, words: [Word64]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(words.len())
+    for w in words { out.push(register(mut c, w)) }
+    out
+}
+
+/// Registers `0..4` after `start`.
+priv fn digest_at(start: Word64) -> [Word64; 4] {
+    let out = [start; 4]
+    for i in 1..4u64 { out[i].id = start.id + i }
+    out
+}
+
+priv fn first_four(state: [Word64; 25]) -> [Word64; 4] { [state[0], state[1], state[2], state[3]] }
+
+/// The words of every part, in order.
+priv fn joined(parts: [[Word64]]) -> Vec<Word64> {
+    let out: Vec<Word64> = []
+    for part in parts { for w in part { out.push(w) } }
+    out
+}
+
+/// Consume the next private bit.
+pub fn CircuitBuilder.private_bit(mut c: CircuitBuilder) -> Bit { Bit { word: emit(mut c, .Bit) } }
+
+/// Consume the next private word.
+pub fn CircuitBuilder.private_word64(mut c: CircuitBuilder) -> Word64 { emit(mut c, .Private) }
+
+/// Consume the next four private words.
+pub fn CircuitBuilder.private_digest(mut c: CircuitBuilder) -> [Word64; 4] {
+    [c.private_word64(), c.private_word64(), c.private_word64(), c.private_word64()]
+}
+
+/// Consume the next public word.
+pub fn CircuitBuilder.public_word64(mut c: CircuitBuilder) -> Word64 { emit(mut c, .Public) }
+
+/// Consume the next four public words.
+pub fn CircuitBuilder.public_digest(mut c: CircuitBuilder) -> [Word64; 4] {
+    [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+}
+
+/// Pin a literal.
+pub fn CircuitBuilder.const_word64(mut c: CircuitBuilder, x: u64) -> Word64 { emit(mut c, .Constant(x)) }
+
+/// Pin a byte string.
+pub fn CircuitBuilder.const_digest(mut c: CircuitBuilder, x: [u8; 32]) -> [Word64; 4] {
+    let w = words(x)
+    [c.const_word64(w[0]), c.const_word64(w[1]), c.const_word64(w[2]), c.const_word64(w[3])]
+}
+
+/// Apply the raw permutation in `x + 5 y` order.
+pub fn CircuitBuilder.keccak_f1600(mut c: CircuitBuilder, state: [Word64; 25]) -> [Word64; 25] {
+    let start = permute(mut c, state, true)
+    let out = [start; 25]
+    for i in 1..25u64 { out[i].id = start.id + i }
+    out
+}
+
+/// Permute a state. Returns the first output.
+priv fn permute(mut c: CircuitBuilder, state: [Word64; 25], full: bool) -> Word64 {
+    let ids: [u64; 25] = [0; 25]
+    for i in 0..25u64 { ids[i] = register(mut c, state[i]) }
+    emit(mut c, .Permute { ids, full })
+}
+
+/// Bits `from..from + length` of a word, moved to `to`.
+@derive(Copy)
+priv struct Field { word: Word64, from: u64, to: u64, length: u64 }
+
+priv fn pack(mut c: CircuitBuilder, parts: [Field], literal: u64) -> Word64 {
+    let fields = Vec.with_capacity<[u64; 4]>(parts.len())
+    for p in parts {
+        if p.length < 1 || p.length > 64 || p.from > 64 - p.length || p.to > 64 - p.length { c.invalid = true }
+        fields.push([register(mut c, p.word), p.from, p.to, p.length])
+    }
+    emit(mut c, .Pack { parts: move fields, literal })
+}
+
+/// Extract one bit as a broadcast selector. Invalid indices fail compilation.
+pub fn CircuitBuilder.bit(mut c: CircuitBuilder, x: Word64, i: u64) -> Bit {
+    if i >= 64 { c.invalid = true }
+    let id = register(mut c, x)
+    Bit { word: emit(mut c, .Extract(id, i)) }
+}
+
+priv fn xor_words(mut c: CircuitBuilder, a: Word64, b: Word64, d: Word64) -> Word64 {
+    let (x, y, z) = (register(mut c, a), register(mut c, b), register(mut c, d))
+    emit(mut c, .Xor(x, y, z))
+}
+
+priv fn sponge(mut c: CircuitBuilder, mode: KeccakMode, input: [Word64]) -> [Word64; 25] {
+    let zero = c.const_word64(0)
+    let state = [zero; 25]
+    let blocks = input.len() / 17
+    let tail = input[17 * blocks..]
+    let last = [zero; 17]
+    for i in 0..tail.len() { last[i] = tail[i] }
+    last[tail.len()] = c.const_word64(suffix(mode).to_u64())
+    let end = c.const_word64(1u64 << 63)
+    last[16] = xor_words(mut c, last[16], end, zero)
+    for k in 0..=blocks {
+        for i in 0..17u64 {
+            let x = if k < blocks { input[17 * k + i] } else { last[i] }
+            state[i] = xor_words(mut c, state[i], x, zero)
+        }
+        state = c.keccak_f1600(state)
+    }
+    state
+}
+
+/// All forty bytes of SHAKE256-320.
+pub fn CircuitBuilder.shake256_320(mut c: CircuitBuilder, input: [Word64]) -> [Word64; 5] {
+    let state = sponge(mut c, .Shake256_320, input)
+    [state[0], state[1], state[2], state[3], state[4]]
+}
+
+/// Sponge over whole little-endian words with the selected suffix.
+pub fn CircuitBuilder.hash(mut c: CircuitBuilder, mode: KeccakMode, input: [Word64]) -> [Word64; 4] {
+    if input.len() >= 17 { return first_four(sponge(mut c, mode, input)) }
+    let ids = registers(mut c, input)
+    digest_at(emit(mut c, .Hash { mode, input: move ids }))
+}
+
+/// Original Keccak-256.
+pub fn CircuitBuilder.keccak256(mut c: CircuitBuilder, input: [Word64]) -> [Word64; 4] { c.hash(.Keccak256, input) }
+
+/// First 32 bytes of SHAKE256-320.
+pub fn CircuitBuilder.shake256_320_trunc32(mut c: CircuitBuilder, input: [Word64]) -> [Word64; 4] {
+    c.hash(.Shake256_320, input)
+}
+
+/// Return `b` if set, otherwise `a`.
+pub fn CircuitBuilder.select_word64(mut c: CircuitBuilder, bit: Bit, a: Word64, b: Word64) -> Word64 {
+    let (t, x, y) = (register(mut c, bit.word), register(mut c, a), register(mut c, b))
+    emit(mut c, .Select(t, x, y))
+}
+
+/// Select all four words with the same bit.
+pub fn CircuitBuilder.select_digest(mut c: CircuitBuilder, bit: Bit, a: [Word64; 4], b: [Word64; 4]) -> [Word64; 4] {
+    let out = a
+    for i in 0..4u64 { out[i] = c.select_word64(bit, a[i], b[i]) }
+    out
+}
+
+/// Fold leaf first. True places the current digest on the right.
+pub fn CircuitBuilder.merkle_root(
+    mut c: CircuitBuilder, mode: KeccakMode, leaf: [Word64; 4], siblings: [[Word64; 4]], bits: [Bit],
+) -> [Word64; 4] {
+    if siblings.len() != bits.len() { c.invalid = true }
+    let node = leaf
+    for i in 0..std.num.min(siblings.len(), bits.len()) {
+        let left = c.select_digest(bits[i], node, siblings[i])
+        // A swap preserves XOR. Reuse the first four mux products.
+        let right = node
+        for k in 0..4u64 { right[k] = xor_words(mut c, node[k], siblings[i][k], left[k]) }
+        node = c.hash(mode, joined([left[..], right[..]]))
+    }
+    node
+}
+
+/// Exact unsigned addition. Overflow makes the relation unsatisfiable.
+pub fn CircuitBuilder.checked_add64(mut c: CircuitBuilder, a: Word64, b: Word64) -> Word64 {
+    let (x, y) = (register(mut c, a), register(mut c, b))
+    emit(mut c, .Add(x, y))
+}
+
+/// Require word equality.
+pub fn CircuitBuilder.assert_eq_word64(mut c: CircuitBuilder, a: Word64, b: Word64) {
+    let (x, y) = (register(mut c, a), register(mut c, b))
+    let _ = emit(mut c, .Equal(x, y))
+}
+
+/// Require digest equality.
+pub fn CircuitBuilder.assert_eq_digest(mut c: CircuitBuilder, a: [Word64; 4], b: [Word64; 4]) {
+    for i in 0..4u64 { c.assert_eq_word64(a[i], b[i]) }
+}
+
+/// The derived unsigned difference `b - a`.
+priv fn difference(mut c: CircuitBuilder, a: Word64, b: Word64) -> Word64 {
+    let (x, y) = (register(mut c, a), register(mut c, b))
+    emit(mut c, .Difference(x, y))
+}
+
+/// Require `a <= b` using a derived unsigned difference witness.
+pub fn CircuitBuilder.assert_le64(mut c: CircuitBuilder, a: Word64, b: Word64) {
+    let d = difference(mut c, a, b)
+    let sum = c.checked_add64(a, d)
+    c.assert_eq_word64(sum, b)
+}
+
+/// Freeze the wiring and compute its verifying key. Fails on invalid construction or a circuit too large for one
+/// table.
+pub fn CircuitBuilder.compile(move c: CircuitBuilder) -> Blueprint fails { BuildError } {
+    if c.invalid { fail .Invalid }
+    compile_ops(move c.ops, c.next)?
+}
+
+/// A private path of `depth` siblings from `leaf` to a public root.
+priv fn path(mut c: CircuitBuilder, depth: u64, mode: KeccakMode, leaf: [Word64; 4]) {
+    let siblings: Vec<[Word64; 4]> = []
+    for _ in 0..depth { siblings.push(c.private_digest()) }
+    let bits: Vec<Bit> = []
+    for _ in 0..depth { bits.push(c.private_bit()) }
+    let root = c.merkle_root(mode, leaf, siblings, bits)
+    let expected = c.public_digest()
+    c.assert_eq_digest(root, expected)
+}
+
+/// Membership with the same leaf and nullifier tags as V2. Fails on depths above 32.
+pub fn merkle_membership(depth: u64, mode: KeccakMode) -> Blueprint fails { BuildError } {
+    if depth > 32 { fail .Invalid }
+    let c = CircuitBuilder.new()
+    let secret = c.private_digest()
+    let leaf_tag = c.const_digest(domain(false))
+    let null_tag = c.const_digest(domain(true))
+    let leaf = c.hash(mode, joined([leaf_tag[..], secret[..]]))
+    let nullifier = c.hash(mode, joined([null_tag[..], secret[..]]))
+    path(mut c, depth, mode, leaf)
+    let expected = c.public_digest()
+    c.assert_eq_digest(nullifier, expected)
+    CircuitBuilder.compile(move c)?
+}
+
+/// A tag of eight bytes as a literal.
+priv fn tag(mut c: CircuitBuilder, name: [u8; 8]) -> Word64 { c.const_word64(std.bytes.load_u64_le(name, 0)) }
+
+/// One input note and two output commitments with an explicit fee. Fails on depths above 32.
+pub fn shielded_spend(depth: u64, mode: KeccakMode) -> Blueprint fails { BuildError } {
+    if depth > 32 { fail .Invalid }
+    let c = CircuitBuilder.new()
+    let note = tag(mut c, b"note/v1_")
+    let null = tag(mut c, b"null/v1_")
+    let sk = c.private_digest()
+    let owner_tag = tag(mut c, b"owner/v1")
+    let owner = c.hash(mode, joined([[owner_tag][..], sk[..]]))
+    let value = c.private_word64()
+    let salt = c.private_digest()
+    let leaf = c.hash(mode, joined([[note][..], owner[..], [value][..], salt[..]]))
+    let nf = c.hash(mode, joined([[null][..], sk[..], leaf[..]]))
+    path(mut c, depth, mode, leaf)
+    let expected = c.public_digest()
+    c.assert_eq_digest(nf, expected)
+    let amounts = [value; 2]
+    for i in 0..2u64 {
+        let key = c.private_digest()
+        amounts[i] = c.private_word64()
+        let nonce = c.private_digest()
+        let commitment = c.hash(mode, joined([[note][..], key[..], amounts[i..i + 1], nonce[..]]))
+        let output = c.public_digest()
+        c.assert_eq_digest(commitment, output)
+    }
+    let fee = c.public_word64()
+    let outputs = c.checked_add64(amounts[0], amounts[1])
+    let total = c.checked_add64(outputs, fee)
+    c.assert_eq_word64(total, value)
+    CircuitBuilder.compile(move c)?
+}
+
+/// Unsigned integer with a range-constrained upper limb.
+@derive(Copy)
+pub struct Word96 { priv lo: Word64, priv hi32: Word64 }
+
+/// Least significant limb first.
+pub fn Word96.words(w: Word96) -> [Word64; 2] { [w.lo, w.hi32] }
+
+/// Require a canonical 32-bit high limb.
+pub fn CircuitBuilder.word96(mut c: CircuitBuilder, lo: Word64, hi32: Word64) -> Word96 {
+    let _ = register(mut c, lo)
+    let low = pack(mut c, [Field { word: hi32, from: 0, to: 0, length: 32 }], 0)
+    c.assert_eq_word64(hi32, low)
+    Word96 { lo, hi32 }
+}
+
+/// Consume two private words, least significant first.
+pub fn CircuitBuilder.private_word96(mut c: CircuitBuilder) -> Word96 {
+    let (a, b) = (c.private_word64(), c.private_word64())
+    c.word96(a, b)
+}
+
+/// Consume two public words, least significant first.
+pub fn CircuitBuilder.public_word96(mut c: CircuitBuilder) -> Word96 {
+    let (a, b) = (c.public_word64(), c.public_word64())
+    c.word96(a, b)
+}
+
+/// Add three base-2^32 digits. Each intermediate fits in 33 bits.
+pub fn CircuitBuilder.checked_add96(mut c: CircuitBuilder, a: Word96, b: Word96) -> Word96 {
+    let carry = c.const_word64(0)
+    let digits = [carry; 2]
+    for i in 0..2u64 {
+        let x = pack(mut c, [Field { word: a.lo, from: 32 * i, to: 0, length: 32 }], 0)
+        let y = pack(mut c, [Field { word: b.lo, from: 32 * i, to: 0, length: 32 }], 0)
+        let xy = c.checked_add64(x, y)
+        digits[i] = c.checked_add64(xy, carry)
+        carry = pack(mut c, [Field { word: digits[i], from: 32, to: 0, length: 1 }], 0)
+    }
+    let low = [Field { word: digits[0], from: 0, to: 0, length: 32 }, Field { word: digits[1], from: 0, to: 32, length: 32 }]
+    let lo = pack(mut c, low, 0)
+    let high = c.checked_add64(a.hi32, b.hi32)
+    let hi = c.checked_add64(high, carry)
+    c.word96(lo, hi)
+}
+
+/// Require matching limbs.
+pub fn CircuitBuilder.assert_eq_word96(mut c: CircuitBuilder, a: Word96, b: Word96) {
+    c.assert_eq_word64(a.lo, b.lo)
+    c.assert_eq_word64(a.hi32, b.hi32)
+}
+
+/// Require unsigned `a <= b`. The high difference is zero exactly when the low limbs decide the comparison.
+pub fn CircuitBuilder.assert_le96(mut c: CircuitBuilder, a: Word96, b: Word96) {
+    let d = difference(mut c, a.hi32, b.hi32)
+    let sum = c.checked_add64(a.hi32, d)
+    c.assert_eq_word64(sum, b.hi32)
+    let bias = c.const_word64(0xffff_ffff)
+    let biased = c.checked_add64(d, bias)
+    let less = c.bit(biased, 32)
+    let lhs = c.select_word64(less, a.lo, b.lo)
+    c.assert_le64(lhs, b.lo)
+}
+
+/// Return `b` if set, otherwise `a`.
+pub fn CircuitBuilder.select_word96(mut c: CircuitBuilder, t: Bit, a: Word96, b: Word96) -> Word96 {
+    let lo = c.select_word64(t, a.lo, b.lo)
+    Word96 { lo, hi32: c.select_word64(t, a.hi32, b.hi32) }
+}
+
+/// The largest count of a tree of `depth` levels.
+priv fn full_count(depth: u64) -> u64 { if depth >= 64 { std.u64.MAX } else { (1u64 << depth) - 1 } }
+
+priv fn frontier_count(mut c: CircuitBuilder, count: Word64, depth: u64) {
+    if depth > 64 { c.invalid = true }
+    if depth < 64 {
+        let max = c.const_word64(full_count(depth))
+        c.assert_le64(count, max)
+    }
+}
+
+/// Root of a non-full frontier. Empty leaves are zero digests. Authenticate `count` separately as a public input.
+/// Empty subtrees can otherwise be presented as occupied, exhausting capacity without changing the root. Use
+/// [[CircuitBuilder.merkle_frontier_root_bound]] for a single commitment.
+pub fn CircuitBuilder.merkle_frontier_root(
+    mut c: CircuitBuilder, mode: KeccakMode, frontier: [[Word64; 4]], count: Word64,
+) -> [Word64; 4] {
+    frontier_count(mut c, count, frontier.len())
+    let empty: [u64; 4] = [0; 4]
+    let node = c.const_digest(digest_of(empty))
+    for i in 0..frontier.len() {
+        let set = c.bit(count, i)
+        let zero = c.const_digest(digest_of(empty))
+        let a = c.select_digest(set, node, frontier[i])
+        let b = c.select_digest(set, zero, node)
+        node = c.hash(mode, joined([a[..], b[..]]))
+        empty = hash_words(mode, pair(empty, empty))
+    }
+    node
+}
+
+/// Commit to a non-full frontier and its exact count. Hash the eight bytes `front/v1`, the raw 32-byte root and the
+/// little-endian u64 count. Check against the trusted commitment before updating the frontier.
+pub fn CircuitBuilder.merkle_frontier_root_bound(
+    mut c: CircuitBuilder, mode: KeccakMode, frontier: [[Word64; 4]], count: Word64,
+) -> [Word64; 4] {
+    let root = c.merkle_frontier_root(mode, frontier, count)
+    let front = tag(mut c, b"front/v1")
+    c.hash(mode, joined([[front][..], root[..], [count][..]]))
+}
+
+/// Append the final leaf of a full tree and return its root. The terminal count 2^64 does not require a [[Word64]]
+/// representation.
+pub fn CircuitBuilder.merkle_frontier_close(
+    mut c: CircuitBuilder, mode: KeccakMode, frontier: [[Word64; 4]], count: Word64, leaf: [Word64; 4],
+) -> [Word64; 4] {
+    if frontier.len() > 64 { c.invalid = true }
+    let max = c.const_word64(full_count(frontier.len()))
+    c.assert_eq_word64(count, max)
+    let node = leaf
+    let _ = registers(mut c, node)
+    for left in frontier { node = c.hash(mode, joined([left[..], node[..]])) }
+    node
+}
+
+/// Append and return the new count. Reject a count that cannot be represented by the frontier (including a
+/// completely full tree).
+pub fn CircuitBuilder.merkle_frontier_append(
+    mut c: CircuitBuilder, mode: KeccakMode, mut frontier: [[Word64; 4]], count: Word64, leaf: [Word64; 4],
+) -> Word64 {
+    let one = c.const_word64(1)
+    let next = c.checked_add64(count, one)
+    let depth = frontier.len()
+    frontier_count(mut c, next, depth)
+    let zero = c.const_word64(0)
+    let node = leaf
+    for i in 0..depth {
+        let old = c.bit(count, i)
+        let new = c.bit(next, i)
+        let write = Bit { word: c.select_word64(old, new.word, zero) }
+        let left = frontier[i]
+        frontier[i] = c.select_digest(write, left, node)
+        if i + 1 < depth { node = c.hash(mode, joined([left[..], node[..]])) }
+    }
+    next
+}

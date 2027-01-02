@@ -19,8 +19,17 @@ starkryoshka-adapter-common = { path = "../../../adapters/statement" }
 starkryoshka-field = { path = "../../../core/field", features = ["std", "prover"] }
 starkryoshka-transcript = { path = "../../../core/transcript", features = ["prover"] }
 starkryoshka-leanvm-verifier = { path = "../../../adapters/leanvm-verifier", features = ["leanpcs", "test-vectors"] }
+starkryoshka-leanpcs = { path = "../../../core/leanpcs", features = ["shake", "prover"] }
+starkryoshka-gkr-keccak = { path = "../../../core/gkr-keccak", features = ["prover"] }
+starkryoshka-sdk = { path = "../../../sdk/starkryoshka-sdk" }
 starkryoshka-merkle = { path = "../../../core/merkle", features = ["prover"] }
 rayon = "1.12"
+# The crates draw their masks from it. `check.sh` swaps its backend for fixed bytes.
+getrandom = "0.3"
+tiny-keccak = { version = "2.0", features = ["keccak"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(getrandom_backend, values("custom"))'] }
 
 # Same settings as the release profile of the main workspace.
 [profile.release]

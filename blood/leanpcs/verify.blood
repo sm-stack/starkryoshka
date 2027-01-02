@@ -1,0 +1,87 @@
+/// A statement binds the ordered list, duplicates included, and its one-byte count.
+namespace leanpcs
+
+pub const MAX_PCS_CLAIMS_PER_STATEMENT: u64 = 16
+/// Columns of a base oracle.
+const LANES: u64 = 64
+const DOMAIN_BATCH: u64 = 0x4c45_414e_0000_0009
+
+/// Check one opening. Fails on malformed, unconsumed or invalid proofs.
+pub fn verify<H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Eq>(
+    claim: PcsClaim<R>, proof: [u8],
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let config = schedule<H, S, R>(claim.n())?
+    let t = leanvm_verifier.Transcript.seeded<S, R>(proof, HashSuite.claim_seed<H>(claim)?)
+    leanvm_verifier.verify_config<S, R>(mut t, claim.n(), LANES, claim.value, claim.root, config) { x =>
+        try leanvm_verifier.eq_eval(x, claim.point)
+    }?
+    t.finish()?
+}
+
+/// `tag`, padded with zeros.
+pub fn tag32(tag: [u8]) -> [u8; 32] requires tag.len() <= 32 {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_from(mut out[..tag.len()], tag)
+    out
+}
+
+/// SHAKE256 of a padded tag and the input.
+pub fn h40(tag: [u8], input: [u8]) -> [u8; 40] {
+    let bytes = tag32(tag).to_vec()
+    bytes.push_bytes(input)
+    shake320(bytes)
+}
+
+/// The digest of an ordered list of 1 to 16 claims. Fails on another number.
+pub fn pcs_statement<S: leanvm_verifier.Duplex<R>, R>(claims: [PcsClaim<R>]) -> [u8; 40] fails { leanvm_verifier.VerifierError } {
+    if claims.len() < 1 || claims.len() > MAX_PCS_CLAIMS_PER_STATEMENT { fail .StackedClaims }
+    let input: Vec<u8> = []
+    for claim in claims { input.push_bytes(h40(b"leanPCS-claim", claim.encode<S, R>()?)) }
+    input.push(claims.len().to_u8())
+    h40(b"leanPCS-statement", input)
+}
+
+/// Check the proof of every claim of a statement.
+pub fn verify_statement<H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Eq>(
+    statement: [u8; 40], claims: [PcsClaim<R>], proofs: [Vec<u8>],
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    if claims.len() != proofs.len() { fail .LengthMismatch }
+    if pcs_statement<S, R>(claims)? != statement { fail .StatementMismatch }
+    for i in 0..claims.len() { verify<H, S, R>(claims[i], proofs[i])? }
+}
+
+/// The transcript of two claims. Separate from single-root claims, with fixed arity and a common domain.
+priv fn batch_seed<H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy>(
+    a: PcsClaim<R>, b: PcsClaim<R>,
+) -> S fails { leanvm_verifier.VerifierError } {
+    if a.n() != b.n() { fail .MultilinearSize }
+    let sponge = HashSuite.tagged<H>(DOMAIN_BATCH, 1 | (a.n() << 8) | (HashSuite.log_inv_rate<H>() << 16))
+    for i in 0..2u64 {
+        let c = if i == 0 { a } else { b }
+        sponge.observe_root(c.root)
+        for x in c.point { sponge.observe(x) }
+        sponge.observe(c.value)
+    }
+    sponge
+}
+
+/// Verify one WHIR chain for two ordered roots at two points.
+pub fn verify_batched<H: HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Eq>(
+    a: PcsClaim<R>, b: PcsClaim<R>, proof: [u8],
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let config = schedule<H, S, R>(a.n())?
+    let t = leanvm_verifier.Transcript.seeded<S, R>(proof, batch_seed<H, S, R>(a, b)?)
+    let cross_ab = t.next_scalar()?
+    let cross_ba = t.next_scalar()?
+    let gamma = t.sample()
+    let eta = t.sample()
+    let target = a.value.add(gamma.mul(cross_ba)).add(eta.mul(cross_ab.add(gamma.mul(b.value))))
+    let second: Option<leanvm_verifier.Paired<R>> = .Some(leanvm_verifier.Paired { root: b.root, gamma })
+    leanvm_verifier.verify_roots<S, R>(mut t, a.n(), LANES, target, a.root, second, config) { x =>
+        try {
+            let first = leanvm_verifier.eq_eval(x, a.point)?
+            first.add(eta.mul(leanvm_verifier.eq_eval(x, b.point)?))
+        }
+    }?
+    t.finish()?
+}

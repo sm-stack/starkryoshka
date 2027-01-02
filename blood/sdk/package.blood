@@ -1,0 +1,1 @@
+Package { name: "sdk", deps: [Dep { name: "transcript" }, Dep { name: "leanvm_verifier" }, Dep { name: "leanpcs" }, Dep { name: "gkr_keccak" }] }

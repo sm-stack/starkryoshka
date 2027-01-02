@@ -1,0 +1,107 @@
+/// Versioned byte encodings of keys and proofs. Integers are little-endian u64 words, roots use the canonical form of
+/// their suite and stream elements the claim encoding. Each value has exactly one encoding.
+namespace gkr_keccak
+
+const TAG_VK: [u8; 8] = [115, 107, 47, 98, 112, 118, 107, 49]
+const TAG_PROOF: [u8; 8] = [115, 107, 47, 98, 112, 112, 102, 49]
+const ELEMENT: u64 = 24
+
+/// The bytes that are left.
+priv struct Input { bytes: [u8], at: u64 }
+
+priv fn Input.take(mut i: Input, len: u64) -> [u8] from { i } fails { leanvm_verifier.VerifierError } {
+    if len > i.bytes.len() - i.at { fail .LengthMismatch }
+    i.at += len
+    i.bytes[i.at - len..i.at]
+}
+
+priv fn Input.size(mut i: Input) -> u64 fails { leanvm_verifier.VerifierError } {
+    let bytes = i.take(8)?
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+priv fn Input.digest(mut i: Input) -> [u8; 40] fails { leanvm_verifier.VerifierError } {
+    let out: [u8; 40] = [0; 40]
+    let bytes = i.take(40)?
+    let _ = std.slice.copy_from(mut out, bytes)
+    out
+}
+
+/// Check the type, version and rate before any other field.
+priv fn Input.header<H: leanpcs.HashSuite<S, R>, S, R>(mut i: Input, tag: [u8; 8]) fails { leanvm_verifier.VerifierError } {
+    let bytes = i.take(8)?
+    require(bytes == tag[..], .EncodingVersion)?
+    require(i.size()? == leanpcs.HashSuite.log_inv_rate<H>(), .PcsInverseRate)?
+}
+
+priv fn Input.root<S: leanvm_verifier.Duplex<R>, R>(mut i: Input) -> R fails { leanvm_verifier.VerifierError } {
+    let bytes = i.take(leanvm_verifier.Duplex.root_bytes<S>())?
+    match leanvm_verifier.Duplex.decode<S>(bytes) {
+        .Some(root) => move root
+        .None => fail .DigestEncoding
+    }
+}
+
+priv fn Input.close(i: Input) fails { leanvm_verifier.VerifierError } { require(i.at == i.bytes.len(), .LengthMismatch)? }
+
+/// Encode as tag, rate, program digest, [[BlueprintVk.commitment]], index root, log batch size, output count, public
+/// count and index dimension.
+pub fn BlueprintVk.to_bytes<H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R>(vk: BlueprintVk<R>) -> Vec<u8> {
+    let out = TAG_VK.to_vec()
+    out.push_u64_le(leanpcs.HashSuite.log_inv_rate<H>())
+    out.push_bytes(vk.program)
+    out.push_bytes(vk.key)
+    out.push_bytes(leanvm_verifier.Duplex.encode<S>(vk.root))
+    for x in [vk.log_batch, vk.extra, vk.public, vk.index_n] { out.push_u64_le(x) }
+    out
+}
+
+/// Decode [[BlueprintVk.to_bytes]] and derive the commitment again from the other fields. The bytes alone establish no
+/// trust: compare [[BlueprintVk.commitment]] with an independently pinned one. Fails on other versions or rates,
+/// noncanonical roots, unsupported shapes, a commitment to different fields and any other length.
+pub fn BlueprintVk.from_bytes<H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R>(
+    bytes: [u8],
+) -> BlueprintVk<R> fails { leanvm_verifier.VerifierError } {
+    let input = Input { bytes, at: 0 }
+    input.header<H, S, R>(TAG_VK)?
+    let program = input.digest()?
+    let key = input.digest()?
+    let root = input.root<S, R>()?
+    let shape: [u64; 4] = [0; 4]
+    for i in 0..4u64 { shape[i] = input.size()? }
+    input.close()?
+    require(shape[0] >= 6 && shape[0] <= MAX_LOG_BATCH, .InvalidCircuitShape)?
+    let vk = BlueprintVk.from_parts<H, S, R>(program, move root, 1u64 << shape[0], shape[1], shape[2], shape[3])?
+    require(vk.key == key, .StatementMismatch)?
+    vk
+}
+
+/// Encode as tag, rate, commitment root, then the reduction messages and the opening, each after its length in bytes.
+pub fn SuccinctProof.to_bytes<H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R>(p: SuccinctProof<R>) -> Vec<u8> {
+    let out = TAG_PROOF.to_vec()
+    out.push_u64_le(leanpcs.HashSuite.log_inv_rate<H>())
+    out.push_bytes(leanvm_verifier.Duplex.encode<S>(p.proof.root))
+    out.push_u64_le(ELEMENT * p.proof.stream.len())
+    for x in p.proof.stream { out.push_bytes(leanpcs.element_bytes(x)) }
+    out.push_u64_le(p.proof.opening.len())
+    out.push_bytes(p.proof.opening)
+    out
+}
+
+/// Decode [[SuccinctProof.to_bytes]]. Only [[BlueprintVk.verify_succinct]] checks the proof itself. Fails on other
+/// versions or rates, noncanonical roots and any other length.
+pub fn SuccinctProof.from_bytes<H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R>, R>(
+    bytes: [u8],
+) -> SuccinctProof<R> fails { leanvm_verifier.VerifierError } {
+    let input = Input { bytes, at: 0 }
+    input.header<H, S, R>(TAG_PROOF)?
+    let root = input.root<S, R>()?
+    let len = input.size()?
+    let (elements, stream): ([u8], Vec<leanvm_verifier.E>) = (input.take(len)?, [])
+    require(len % ELEMENT == 0, .LengthMismatch)?
+    for i in 0..len / ELEMENT { stream.push(leanpcs.element_of_bytes(elements[ELEMENT * i..ELEMENT * (i + 1)])) }
+    let size = input.size()?
+    let opening = input.take(size)?.to_vec()
+    input.close()?
+    SuccinctProof { proof: Proof { root: move root, stream: move stream, opening: move opening } }
+}

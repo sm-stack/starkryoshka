@@ -1,0 +1,229 @@
+/// Forged registers, and the equations that the Lean proofs in `formal/gkr-keccak` are about.
+namespace gkr_keccak
+
+/// Change registers after the native evaluation, then rebuild the full trace. Every copy of a changed wire agrees,
+/// including the public pins.
+priv fn check_forgery(move c: CircuitBuilder, inputs: Inputs, wire: Word64, value: u64) needs {
+    std.tasks.Tasks, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.test.Asserts,
+} fails { BuildError, Missing } {
+    let bp = c.compile()?
+    let .Some(honest) = rate4(bp, inputs, []) else { fail Missing.Value }
+    assert accepts(bp, [], honest)
+    let .Some(registers) = run(bp, inputs, []) else { fail Missing.Value }
+    let forged = registers.clone()
+    forged[wire.id] = value
+    let .Some(batch) = batch_of(bp, forged) else { fail Missing.Value }
+    let proof = proof_of<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bp, [], move batch, 7)
+    if proof is .Some(p) { assert !accepts(bp, [], p) }
+}
+
+priv fn check_forgeries() needs {
+    std.tasks.Tasks, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.test.Asserts,
+} fails { BuildError, Missing } {
+    let (none, high) = (inputs_of([], []), inputs_of([1u64 << 63], []))
+    // Packed and extracted bits.
+    let c = CircuitBuilder.new()
+    let packed = pack(mut c, [Field { word: c.private_word64(), from: 60, to: 4, length: 4 }], 3)
+    check_forgery(move c, high, packed, 3)?
+    let c = CircuitBuilder.new()
+    let x = c.private_word64()
+    let extracted = c.bit(x, 63)
+    check_forgery(move c, high, extracted.word, 0)?
+    // The last lane of a full output.
+    let c = CircuitBuilder.new()
+    let zero = c.const_word64(0)
+    let out = c.keccak_f1600([zero; 25])
+    check_forgery(move c, none, out[24], 0)?
+    // A selection whose bit is set.
+    let c = CircuitBuilder.new()
+    let t = c.private_bit()
+    let (a, b) = (c.const_word64(7), c.const_word64(11))
+    let out = c.select_word64(t, a, b)
+    check_forgery(move c, inputs_of([], [true]), out, 7)?
+    // The carry of a frontier.
+    let c = CircuitBuilder.new()
+    let slots = [c.const_digest([3; 32]), c.const_digest([0; 32])]
+    let (leaf, count) = (c.const_digest([9; 32]), c.const_word64(1))
+    let _ = c.merkle_frontier_append(.Keccak256, mut slots, count, leaf)
+    check_forgery(move c, none, slots[1][0], 0)?
+    // The order of the limbs in a comparison.
+    for change in [[0u64, 10], [1, 2]] {
+        let c = CircuitBuilder.new()
+        let (a, b) = (c.private_word96(), c.private_word96())
+        c.assert_le96(a, b)
+        check_forgery(move c, inputs_of([8, 1, 9, 1], []), a.words()[change[0]], change[1])?
+    }
+}
+
+test "forged registers are rejected" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        check_forgeries()?
+    }
+}
+
+test "packed fields are nonempty and in bounds" {
+    for bad in [[0u64, 0, 0], [0, 0, 65], [1, 0, 64], [0, 63, 2], [0, 0, 64]] {
+        let c = CircuitBuilder.new()
+        let x = c.private_word64()
+        let _ = pack(mut c, [Field { word: x, from: bad[0], to: bad[1], length: bad[2] }], 0)
+        assert ((try c.compile()) is .Ok(_)) == (bad == [0u64, 0, 64])
+    }
+}
+
+/// The equation as a Lean term, and its number. A new kind of equation must be listed here before any file can be
+/// exported.
+priv fn equation(c: Constraint) -> (u64, str) {
+    match c {
+        .Copy(a, b) => (0, ".copy $a $b")
+        .Xor(ids) => (1, ".xor ${ids[0]} ${ids[1]} ${ids[2]} ${ids[3]}")
+        .ConstPin(i, v) => (2, ".constPin $i $v")
+        .PublicPin(i, j) => (3, ".publicPin $i $j")
+        .Broadcast(i) => (4, ".broadcast $i")
+        .Pack { out, parts, literal } => {
+            let slices: Vec<str> = []
+            for p in parts { slices.push("⟨${p[0]}, ${p[1]}, ${p[2]}, ${p[3]}⟩") }
+            (5, ".pack $out [${std.text.join(slices, ", ")}] $literal")
+        }
+        .Extract { out, from, bit } => (6, ".extract $out $from $bit")
+        .Mux(i) => (7, ".mux $i")
+        .Delta(ids) => (8, ".delta ${ids[0]} ${ids[1]} ${ids[2]}")
+        .Select(i, a, o) => (9, ".select $i $a $o")
+        .Add64(i) => (10, ".add64 $i")
+    }
+}
+
+/// The text of one file, and the equations that any file has shown.
+priv struct Export { text: str, seen: [bool; 11], literal: bool }
+
+priv struct Port { name: str, word: Word64 }
+
+priv fn port(name: str, word: Word64) -> Port { Port { name: name.clone(), word } }
+
+/// The cell of a register.
+priv fn cell_of(bp: Blueprint, id: u64) -> u64 fails { Missing } {
+    for i in 0..bp.cells.len() { if bp.cells[i] is .Wire(x) && x == id { return i } }
+    fail Missing.Value
+}
+
+priv fn export(mut out: Export, name: str, move c: CircuitBuilder, ports: [Port]) fails { BuildError, Missing } {
+    let bp = c.compile()?
+    out.text.push("\nnamespace $name\n")
+    for p in ports { out.text.push("def ${p.name} : Nat := ${cell_of(bp, p.word.id)?}\n") }
+    let rows: Vec<str> = []
+    for e in bp.constraints {
+        let (kind, row) = equation(e)
+        out.seen[kind] = true
+        if e is .Pack { literal, .. } && literal != 0 { out.literal = true }
+        rows.push(row)
+    }
+    out.text.push("def constraints : List Constraint := [\n  ${std.text.join(rows, ",\n  ")}]\nend $name\n")
+}
+
+priv fn export_add(mut out: Export) fails { BuildError, Missing } {
+    let c = CircuitBuilder.new()
+    let (a, b) = (c.private_word64(), c.private_word64())
+    let sum = c.checked_add64(a, b)
+    export(mut out, "Add64", move c, [port("a", a), port("b", b), port("out", sum)])?
+    let c = CircuitBuilder.new()
+    let (a, b) = (c.private_word64(), c.private_word64())
+    c.assert_le64(a, b)
+    export(mut out, "Le64", move c, [port("a", a), port("b", b)])?
+}
+
+priv fn export_wide(mut out: Export) fails { BuildError, Missing } {
+    let c = CircuitBuilder.new()
+    let a = c.private_word96()
+    export(mut out, "Canonical", move c, [port("lo", a.lo), port("hi", a.hi32)])?
+    let c = CircuitBuilder.new()
+    let (a, b) = (c.private_word96(), c.private_word96())
+    let sum = c.checked_add96(a, b)
+    let ports = [
+        port("lo", a.lo), port("hi", a.hi32), port("loB", b.lo), port("hiB", b.hi32), port("outLo", sum.lo), port("outHi", sum.hi32),
+    ]
+    export(mut out, "Add96", move c, ports)?
+    let c = CircuitBuilder.new()
+    let (a, b) = (c.private_word96(), c.private_word96())
+    c.assert_le96(a, b)
+    export(mut out, "Le96", move c, [port("lo", a.lo), port("hi", a.hi32), port("loB", b.lo), port("hiB", b.hi32)])?
+}
+
+priv fn export_select(mut out: Export) fails { BuildError, Missing } {
+    for compact in [false, true] {
+        let c = CircuitBuilder.new()
+        let t = c.private_bit()
+        let (a, b) = (c.private_word64(), c.private_word64())
+        let chosen = c.select_word64(t, a, b)
+        let reversed = c.select_word64(t, b, a)
+        if compact {
+            // Leave no dedicated row for selections at the minimum batch size.
+            for _ in 0..64u64 {
+                let (x, y) = (c.private_word64(), c.private_word64())
+                let _ = c.checked_add64(x, y)
+            }
+        }
+        let ports = [port("bit", t.word), port("a", a), port("b", b), port("out", chosen), port("rev", reversed)]
+        export(mut out, if compact { "Compact" } else { "Standard" }, move c, ports)?
+    }
+}
+
+priv fn export_frontier(mut out: Export) fails { BuildError, Missing } {
+    let c = CircuitBuilder.new()
+    let count = c.private_word64()
+    let slots = [c.private_digest(), c.private_digest(), c.private_digest(), c.private_digest()]
+    let leaf = c.private_digest()
+    let initial = slots
+    let next = c.merkle_frontier_append(.Keccak256, mut slots, count, leaf)
+    let ports = [port("count", count), port("next", next)].to_vec()
+    // The selector of every word of every slot.
+    let (selectors, start) = ([[NOWHERE; 4]; 4], 0u64)
+    for op in c.ops {
+        if op is .Select(t, _, _) {
+            for i in 0..4u64 { for l in 0..4u64 { if slots[i][l].id == start { selectors[i][l] = t } } }
+        }
+        start += op_width(op)
+    }
+    for i in 0..4u64 {
+        let t = selectors[i][0]
+        if t == NOWHERE || selectors[i] != [t; 4] { fail Missing.Value }
+        ports.push(port("write$i", Word64 { builder: c.id, id: t }))
+    }
+    for i in 0..16u64 { ports.push(port("left_$i", initial[i / 4][i % 4])) }
+    for i in 0..4u64 { ports.push(port("leaf_$i", leaf[i])) }
+    for i in 0..16u64 { ports.push(port("updated_$i", slots[i / 4][i % 4])) }
+    export(mut out, "FrontierStep", move c, ports)?
+}
+
+/// The remaining equations: a three-input XOR, a public pin and a pack whose nonzero literal bytes are disjoint from its
+/// slices.
+priv fn export_misc(mut out: Export) fails { BuildError, Missing } {
+    let c = CircuitBuilder.new()
+    let (x, y, z) = (c.private_word64(), c.private_word64(), c.private_word64())
+    let mixed = xor_words(mut c, x, y, z)
+    let fields = [Field { word: mixed, from: 8, to: 0, length: 8 }, Field { word: y, from: 0, to: 16, length: 16 }]
+    let packed = pack(mut c, fields, 0xa500_0000_0000_3c00)
+    let pin = c.public_word64()
+    c.assert_eq_word64(packed, pin)
+    let ports = [port("x", x), port("y", y), port("z", z), port("mixed", mixed), port("packed", packed), port("pin", pin)]
+    export(mut out, "XorPackPin", move c, ports)?
+}
+
+test "the Lean exports are in sync" {
+    provide { std.sys.Host } {
+        let out = Export { text: "", seen: [false; 11], literal: false }
+        for file in ["Add64", "Word96", "Select", "FrontierStep", "Misc"] {
+            out.text = "-- Generated by lean_export_in_sync. Do not edit.\nimport GkrKeccak.Blueprint\n\nnamespace GkrKeccak.Compiled\n"
+            match file {
+                "Add64" => export_add(mut out)?
+                "Word96" => export_wide(mut out)?
+                "Select" => export_select(mut out)?
+                "FrontierStep" => export_frontier(mut out)?
+                _ => export_misc(mut out)?
+            }
+            out.text.push("\nend GkrKeccak.Compiled\n")
+            assert std.sys.Fs.read_text("../formal/gkr-keccak/GkrKeccak/Compiled/$file.lean")? == out.text
+        }
+        // Every kind of equation reaches Lean through at least one file.
+        assert out.seen == [true; 11]
+        assert out.literal
+    }
+}

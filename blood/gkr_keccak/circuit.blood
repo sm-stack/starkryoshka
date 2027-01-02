@@ -1,0 +1,309 @@
+/// Transpose word constraints onto the same (slot, bit) cube as the permutations. Each product column has a fixed pair of
+/// operands across all slots.
+namespace gkr_keccak
+
+const DOMAIN_CIRCUIT: u64 = 0x4c45_414e_0000_0007
+const PAIRS: u64 = 47
+const COEFFICIENTS: u64 = 79
+
+/// First mask of the lanes' values at the end of the wiring sumcheck. Keep the original mask coordinates through
+/// B = 4096.
+priv fn endpoint_offset(log_batch: u64) -> u64 { product_offset(log_batch) - 80 }
+
+/// The lanes of a product: 32 squares, a selector with its two neighbours in each block of four cells, and the products
+/// of an addition.
+priv fn pair_of(i: u64) -> [u64; 2] {
+    if i < 32 { return [i, i] }
+    if i < 44 {
+        let base = (i - 32) / 2 * 4
+        return [base, base + 1 + i % 2]
+    }
+    if i == 44 { [0, 1] } else if i == 45 { [3, 0] } else { [3, 1] }
+}
+
+priv fn circuit_triples(log_batch: u64) -> Vec<[u64; 3]> {
+    let (offset, triples) = (endpoint_offset(log_batch), chi_triples())
+    for i in 0..PAIRS {
+        let p = pair_of(i)
+        triples.push([offset + p[0], offset + p[1], offset + 32 + i])
+    }
+    triples
+}
+
+/// The sum of the kernel at the bits of a word.
+priv fn project_word(word: u64, z: [[u64; 3]]) -> [u64; 3] {
+    let (sum, bits) = (ZERO3, word)
+    while bits != 0 {
+        sum = add3(sum, z[bits.trailing_zeros()])
+        bits &= bits - 1
+    }
+    sum
+}
+
+/// Weigh all equations of a circuit by powers of `alpha`, and return the constant part of their sum. Bitness comes first,
+/// on every cell including otherwise unused columns. With `pin`, public words stay out of the constant: their cells get
+/// powers of their own and a shape over the 64 elements of `z` behind the bit kernel, which hold the basis of K.
+priv fn transpose_circuit(
+    bp: Blueprint, public: [u64], z: [[u64; 3]], alpha: [u64; 3], pin: Option<[u64; 3]>,
+) -> (Wires, [u64; 3]) {
+    let (w, width) = (Wires.new(bp.batch), table_width(bp.batch))
+    for i in 32..PAIRS { w.pairs.push(pair_of(i)) }
+    let lanes = powers3(alpha, width + 1)
+    for l in 0..width { w.lanes[l] = lanes[l] }
+    w.slots = powers3(lanes[width], bp.batch + 1)
+    let (power, target) = (w.slots.pop() ?? ZERO3, ZERO3)
+    let (packed, pinned) = match pin {
+        .Some(x) => (true, x)
+        .None => (false, ZERO3)
+    }
+    for constraint in bp.constraints {
+        let k = power
+        power = mul3(power, alpha)
+        match constraint {
+            .Extract { out, from, bit } => {
+                w.add(out / 32, out % 32, k)
+                w.patch(from / 32, from % 32, [bit, 0, 0], k)
+            }
+            .Pack { out, parts, literal } => {
+                w.add(out / 32, out % 32, k)
+                target = add3(target, mul3(k, project_word(literal, z)))
+                for p in parts { w.patch(p[0] / 32, p[0] % 32, [p[1], p[2], p[3]], k) }
+            }
+            .Copy(a, b) => {
+                w.add(a / 32, a % 32, k)
+                w.add(b / 32, b % 32, k)
+            }
+            .Xor(ids) => for i in ids { w.add(i / 32, i % 32, k) }
+            .ConstPin(i, value) => {
+                w.add(i / 32, i % 32, k)
+                target = add3(target, mul3(k, project_word(value, z)))
+            }
+            .PublicPin(i, index) => if packed {
+                w.patch(i / 32, i % 32, [0, 64, 64], pinned)
+                pinned = mul3(pinned, alpha)
+            } else {
+                w.add(i / 32, i % 32, k)
+                target = add3(target, mul3(k, project_word(public[index], z)))
+            }
+            .Broadcast(i) => {
+                w.add(i / 32, i % 32, k)
+                w.patch(i / 32, i % 32, [0, 0, 0], k)
+            }
+            .Delta(ids) => for i in ids { w.add(i / 32, i % 32, k) }
+            .Select(delta, a, out) => {
+                // out + a + t (a + b) = 0. Delta occupies lane 1 or 2 within the same four-lane block as its selector.
+                w.add(a / 32, a % 32, k)
+                w.add(out / 32, out % 32, k)
+                let lane = delta % 32
+                w.gates.push(Gate { slot: delta / 32, pair: 2 * (lane / 4) + lane % 4 - 1, weight: k })
+            }
+            .Mux(i) => {
+                w.add(i / 32, i % 32 + 1, k)
+                w.add(i / 32, i % 32 + 3, k)
+                for p in 0..2u64 { w.gates.push(Gate { slot: i / 32, pair: (i % 32) / 2 + p, weight: k }) }
+            }
+            .Add64(i) => {
+                // Columns (a, b, sum, cin, cout). Each identity gets its own power.
+                let slot = i / 32
+                let (link, last) = (mul3(power, alpha), mul3(mul3(power, alpha), alpha))
+                for l in 0..4u64 { w.add(slot, l, k) }
+                w.add(slot, 4, power)
+                for p in 12..15u64 { w.gates.push(Gate { slot, pair: p, weight: power }) }
+                // cin = cout << 1, including cin[0] = 0. Reject cout[63].
+                w.add(slot, 3, link)
+                w.patch(slot, 4, [0, 1, 63], link)
+                w.patch(slot, 4, [63, 0, 0], last)
+                power = mul3(last, alpha)
+            }
+        }
+    }
+    (move w, target)
+}
+
+/// Route the entire output functional through the wiring.
+priv fn add_outputs(
+    bp: Blueprint, mut w: Wires, output: Claim, scale: leanvm_verifier.E,
+) needs { std.tasks.Tasks } {
+    let (eq, lanes) = (kernel(leanvm_verifier.limbs_of(output.point[6..])), leanvm_verifier.limbs_of(output.lanes))
+    for j in 0..eq.len() {
+        let k = mul3(scale.limbs(), eq[j])
+        for l in 0..4u64 { w.add(j, 26 + l, mul3(k, lanes[l])) }
+        if 21 * j < bp.extra.len() {
+            for l in 0..21u64 {
+                let i = bp.extra[21 * j + l]
+                w.add(i / 32, i % 32, mul3(k, lanes[l + 4]))
+            }
+        }
+    }
+}
+
+/// The equations at values `v` of the lanes.
+priv fn wire_value(v: [leanvm_verifier.E], w: [leanvm_verifier.E]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let sum = dot(v[..32], w)
+    for i in 0..PAIRS {
+        let p = pair_of(i)
+        sum = sum.add(w[32 + i].mul(v[p[0]].mul(v[p[1]])))
+    }
+    sum
+}
+
+/// Expand f(v + M) + f(v). The M_a M_b terms are bound by [[Game.products]].
+priv fn correction(
+    offset: u64, v: [leanvm_verifier.E], w: [leanvm_verifier.E],
+) -> Vec<Term> needs { leanvm_verifier.Trace } {
+    let form = block(offset, w[..32])
+    for i in 0..PAIRS {
+        let (p, k) = (pair_of(i), w[32 + i])
+        form.push(Term { at: offset + 32 + i, weight: k })
+        if p[0] != p[1] {
+            form.push(Term { at: offset + p[0], weight: k.mul(v[p[1]]) })
+            form.push(Term { at: offset + p[1], weight: k.mul(v[p[0]]) })
+        }
+    }
+    form
+}
+
+/// What a wiring sumcheck leaves. A verifier has neither values nor coefficients.
+priv struct Wired { sc: Sumcheck, lanes: Vec<[u64; 3]>, coefficients: Vec<leanvm_verifier.E> }
+
+/// The sumcheck over the equations of a circuit. Only the prover needs `wires`.
+pub fn Game.wire_sum<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, target: leanvm_verifier.E, n: u64, move wires: Option<Wires>, z: [leanvm_verifier.E],
+) -> Wired needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let prover: Vec<Wiring> = []
+    if g.tables.proving() {
+        match move wires {
+            .Some(w) => prover.push(Wiring.new(g.tables, move w, leanvm_verifier.limbs_of(z)))
+            .None => fail .UncommittedColumn
+        }
+    }
+    let sc = g.begin(target, true)?
+    for _ in 0..n {
+        let c = if prover.len() > 0 { prover[0].round(g.tables, sc.point) } else { [ZERO3; 3] }
+        let _ = g.round(mut sc, c)?
+    }
+    g.end(sc)
+    if prover.len() == 0 { return Wired { sc: move sc, lanes: Vec.filled(32, ZERO3), coefficients: [] } }
+    let coefficients = prover[0].finish(sc.point).row()
+    Wired { sc: move sc, lanes: prover[0].cells.clone(), coefficients: move coefficients }
+}
+
+/// Close the wiring sumcheck at the lanes' values `v`, and mix them.
+pub fn Game.close_wires<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, width: u64, point: [leanvm_verifier.E], end: leanvm_verifier.E, v: [leanvm_verifier.E],
+    w: [leanvm_verifier.E],
+) -> Claim needs { leanvm_verifier.Trace } {
+    let offset = endpoint_offset(point.len() - 6)
+    g.ledger.finish(end.add(wire_value(v, w)), correction(offset, v, w))
+    let (powers, lanes) = (leanvm_verifier.powers(g.sample(), 32), [zero(); 32])
+    for l in 0..width { lanes[l] = powers[l] }
+    Claim { point: point.to_vec(), lanes, value: dot(lanes, v), delta: block(offset, lanes) }
+}
+
+/// Reduce a circuit with its public words to an opening claim. Both sides read the whole circuit.
+priv fn reduce_circuit<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy, C: Channel,
+>(
+    bp: Blueprint, public: [u64], root: R, move io: C, move tables: Tables,
+) -> Reduction<C, R> needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    require(public.len() == bp.public_count, .PublicInputCount)?
+    let (n, extra) = (variables(bp), bp.extra.len() / 21)
+    let sponge = leanpcs.HashSuite.tagged<H>(DOMAIN_CIRCUIT, (1 << 32) | leanpcs.HashSuite.log_inv_rate<H>())
+    for i in 0..5u64 { sponge.observe(leanvm_verifier.E.new(std.bytes.load_u64_le(bp.key, 8 * i), 0, 0)) }
+    sponge.observe(leanvm_verifier.E.new(public.len(), bp.committed_n(), 0))
+    for word in public { sponge.observe(leanvm_verifier.E.new(word, 0, 0)) }
+    sponge.observe_root(root)
+    let g = Game { io: move io, tables: move tables, sponge: move sponge, ledger: Ledger.new(false, n + 3) }
+    let ends = g.ends(n, extra)?
+    let z = if extra == 0 { leanvm_verifier.eq_kernel(g.draw(6)[..]) } else { leanvm_verifier.eq_kernel(ends.output.point[..6]) }
+    let (wires, constant) = transpose_circuit(bp, public, leanvm_verifier.limbs_of(z), g.sample().limbs(), .None)
+    let target = leanvm_verifier.E.from_limbs(constant)
+    if extra > 0 {
+        // The independent scale separates the outputs from the ordinary wire equations.
+        let scale = g.sample()
+        target = target.add(scale.mul(ends.output.value))
+        add_form(mut g.ledger.pending, ends.output.delta, scale)
+        add_outputs(bp, mut wires, ends.output, scale)
+        ends.output = Claim { point: ends.output.point.clone(), lanes: [zero(); 32], value: zero(), delta: [] }
+    }
+    let kept: Option<Wires> = .None
+    let verifier: Vec<Wires> = []
+    if g.tables.proving() { kept = .Some(move wires) } else { verifier.push(move wires) }
+    let wired = g.wire_sum(target, n, move kept, z)?
+    let v = g.masked(endpoint_offset(n - 6), wired.lanes)?
+    if verifier.len() > 0 { wired.coefficients = verifier[0].at(leanvm_verifier.limbs_of(z), wired.sc.point).row() }
+    let claim = g.close_wires(table_width(bp.batch), wired.sc.point, wired.sc.claim, v, wired.coefficients)
+    let out = g.conclude(root, [move ends.output, move ends.input, move claim], circuit_triples(n - 6))?
+    Reduction { claim: move out, io: move g.io, tables: move g.tables }
+}
+
+/// Verify a proof under this exact key and public input sequence. Fails on malformed proofs, wrong arity and unsatisfied
+/// equations.
+pub fn Blueprint.verify<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Eq,
+>(
+    bp: Blueprint, public: [u64], proof: Proof<R>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        reduce_circuit<H, S, R, Reader>(bp, public, proof.root, Reader { stream: proof.stream.clone(), at: 0 }, Tables.none())?
+    }
+    require(out.io.at == proof.stream.len(), .ProofNotConsumed)?
+    leanpcs.verify<H, S, R>(out.claim, proof.opening)?
+}
+
+/// Trace the permutations of a circuit. None if the inputs do not satisfy it.
+priv fn circuit_batch(bp: Blueprint, inputs: Inputs, public: [u64]) -> Option<KeccakBatch> needs { std.tasks.Tasks } {
+    let .Some(registers) = run(bp, inputs, public) else { return .None }
+    batch_of(bp, registers)
+}
+
+priv fn batch_of(bp: Blueprint, registers: [u64]) -> Option<KeccakBatch> needs { std.tasks.Tasks } {
+    let (table, inputs): (Vec<[u64; 32]>, Vec<[u64; 25]>) = (Vec.filled(bp.batch, [0u64; 32]), Vec.filled(bp.batch, [0u64; 25]))
+    for j in 0..bp.batch {
+        for l in 0..32u64 {
+            table[j][l] = match bp.cells[32 * j + l] {
+                .Free => 0
+                .Literal(x) => x
+                .Wire(i) => registers[i]
+                .Delta(a, b) => registers[a] ^ registers[b]
+            }
+        }
+        for l in 0..25u64 { inputs[j][l] = table[j][l] }
+    }
+    let .Some(traced) = KeccakBatch.trace(move inputs) else { return .None }
+    let batch = move traced
+    for j in 0..bp.batch {
+        batch.table[j][25] = table[j][25]
+        for l in 30..32u64 { batch.table[j][l] = table[j][l] }
+    }
+    .Some(move batch)
+}
+
+/// Prove a circuit about a batch with the randomness of `seed`. Never use a seed twice.
+priv fn build_circuit<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    bp: Blueprint, public: [u64], move batch: KeccakBatch, seed: [u8; 32],
+) -> Proof<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { leanvm_verifier.VerifierError } {
+    let p = prepare<H, S, R>(move batch, seed, 32, circuit_triples(variables(bp) - 6), .None)?
+    let out = reduce_circuit<H, S, R, Sender>(bp, public, p.committed.root(), Sender { stream: [] }, move p.tables)?
+    finish_proof<H, S, R>(move p.committed, out.claim, move out.io.stream)?
+}
+
+/// Produce a fresh single-opening proof. Use synthetic inputs only. Fails on inconsistent inputs, entropy failures and
+/// failed protocol guards.
+pub fn Blueprint.prove<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    bp: Blueprint, inputs: Inputs, public: [u64],
+) -> Proof<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { ProverError } {
+    let .Some(batch) = circuit_batch(bp, inputs, public) else { fail .Witness }
+    let (traced, seed) = (move batch, fresh_seed()?)
+    build_circuit<H, S, R>(bp, public, move traced, seed) catch { e => fail .Protocol(e) }
+}

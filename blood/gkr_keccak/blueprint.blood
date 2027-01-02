@@ -1,0 +1,326 @@
+/// Immutable circuit layout and native interpreter.
+namespace gkr_keccak
+
+/// Private words and bits in their respective declaration orders.
+pub struct Inputs {
+    /// Packed words, including four words per digest.
+    pub words: Vec<u64>
+    /// One entry per private bit.
+    pub bits: Vec<bool>
+}
+
+/// Static circuit with a domain-separated SHAKE256-320 verifying key.
+pub struct Blueprint {
+    priv ops: Vec<Op>
+    priv constraints: Vec<Constraint>
+    priv public_count: u64
+    priv key: [u8; 40]
+    priv batch: u64
+    priv hashes: u64
+    /// The cells of outputs 4 to 24 of every full permutation.
+    priv extra: Vec<u64>
+    /// Row by row, what a cell of the table holds. Digest lanes are outputs.
+    priv cells: Vec<Cell>
+}
+
+@derive(Copy)
+priv enum Cell {
+    Free
+    Literal(u64)
+    Wire(u64)
+    /// The XOR of two registers.
+    Delta(u64, u64)
+}
+
+/// An equation between cells. The sum of the named words is zero.
+priv enum Constraint {
+    Copy(u64, u64)
+    Xor([u64; 4])
+    ConstPin(u64, u64)
+    PublicPin(u64, u64)
+    Broadcast(u64)
+    Pack { out: u64, parts: Vec<[u64; 4]>, literal: u64 }
+    Extract { out: u64, from: u64, bit: u64 }
+    Mux(u64)
+    Delta([u64; 3])
+    /// The cell of the delta, then `a` and the output.
+    Select(u64, u64, u64)
+    Add64(u64)
+}
+
+priv fn compile_ops(move ops: Vec<Op>, count: u64) -> Blueprint fails { BuildError } {
+    for op in ops {
+        if op is .Hash { input, .. } && input.len() > 16 { fail .Invalid }
+    }
+    for log in 6..=MAX_LOG_BATCH {
+        // Preserve the existing key and placement whenever they fit.
+        for compact in [false, true] {
+            if (try layout(ops, count, 1u64 << log, compact)) is .Ok(bp) {
+                let out = move bp
+                out.ops = move ops
+                return out
+            }
+        }
+    }
+    fail .Capacity
+}
+
+/// Number of physical rows, including auxiliary operations and padding.
+pub fn Blueprint.batch_size(bp: Blueprint) -> u64 { bp.batch }
+
+/// Number of permutations requested by the program.
+pub fn Blueprint.permutations(bp: Blueprint) -> u64 { bp.hashes }
+
+/// Logarithm of the masked commitment length.
+pub fn Blueprint.committed_n(bp: Blueprint) -> u64 { committed_log(bp.batch) }
+
+/// Canonical digest of opcodes, literals, padding modes and register indices.
+pub fn Blueprint.verifying_key(bp: Blueprint) -> [u8; 40] { bp.key }
+
+/// The variables of a commitment to the masked table of a batch.
+priv fn committed_log(batch: u64) -> u64 {
+    let log = log2(packed_len(batch))
+    log + (if half_share(log) { 3 } else { 4 })
+}
+
+priv fn variables(bp: Blueprint) -> u64 { log2(bp.batch) + 6 }
+
+/// Lanes of the table that hold no randomness.
+priv fn table_width(batch: u64) -> u64 { if batch >= 256 { 30 } else { 32 } }
+
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+
+/// A layout in progress: the cells, the first cell of each register, and the equations.
+priv struct Placement { cells: Vec<Cell>, positions: Vec<u64>, constraints: Vec<Constraint> }
+
+/// Put a register into a cell, equal to its first one if it has any.
+priv fn write(mut p: Placement, index: u64, id: u64) {
+    p.cells[index] = .Wire(id)
+    if p.positions[id] == NOWHERE { p.positions[id] = index } else { p.constraints.push(.Copy(index, p.positions[id])) }
+}
+
+/// One placement of every opcode. A compact block of four cells has two existing products `t d0` and `t d1`.
+/// Fails if the circuit does not fit.
+priv fn layout(ops: [Op], count: u64, batch: u64, compact: bool) -> Blueprint fails { BuildError } {
+    if count > 32 * batch || ops.len() > 64 * batch { fail .Capacity }
+    let p = Placement { cells: Vec.filled(32 * batch, Cell.Free), positions: Vec.filled(count, NOWHERE), constraints: [] }
+    let (raw, hashes, muxes, adds) = (0u64, 0u64, 0u64, 0u64)
+    for op in ops {
+        match op {
+            .Permute { full, .. } => {
+                hashes += 1
+                if full { raw += 1 }
+            }
+            .Hash { .. } => hashes += 1
+            .Select(_, _, _) => muxes += 1
+            .Add(_, _) => adds += 1
+            _ => {}
+        }
+    }
+    let add = hashes + (if compact { 0 } else { (muxes + 5) / 6 })
+    if add + adds > batch || (compact && muxes == 0) { fail .Capacity }
+    // Addition uses lanes 0..5, leaving blocks 2..6 available.
+    let (row, block) = (hashes, if adds > 0 { 2u64 } else { 0 })
+    let spare: Vec<u64> = Vec.filled(if compact { count } else { 0 }, NOWHERE)
+    let selections: Vec<[u64; 4]> = []
+    let (perm, hash, mux, start) = (0u64, raw, 0u64, 0u64)
+    let description: Vec<u8> = if compact { b"binary-circuit/v3" } else { b"binary-circuit/v2" }
+    for op in ops {
+        // Fixed arity per opcode except length-prefixed hash inputs.
+        let fields: Vec<u64> = []
+        match op {
+            .Private => fields.push(0)
+            .Bit => fields.push(1)
+            .Public => fields.push(2)
+            .Constant(v) => {
+                fields.push(3)
+                fields.push(v)
+            }
+            .Permute { ids, full } => {
+                let base = 32 * (if full { perm } else { hash })
+                if full { perm += 1 } else { hash += 1 }
+                for l in 0..25u64 { write(mut p, base + l, ids[l]) }
+                for l in 0..4u64 { write(mut p, base + 26 + l, start + l) }
+                fields = [10, if full { 1 } else { 0 }]
+                for id in ids { fields.push(id) }
+            }
+            .Pack { parts, literal } => {
+                fields = [11, parts.len()]
+                for part in parts { for x in part { fields.push(x) } }
+                fields.push(literal)
+            }
+            .Extract(id, i) => fields = [12, id, i]
+            .Hash { mode, input } => {
+                let base = 32 * hash
+                hash += 1
+                for l in 0..input.len() { write(mut p, base + l, input[l]) }
+                for l in 0..4u64 { write(mut p, base + 26 + l, start + l) }
+                for l in input.len()..25 {
+                    let value = (if l == input.len() { suffix(mode).to_u64() } else { 0 }) ^ (if l == 16 { 1u64 << 63 } else { 0 })
+                    p.cells[base + l] = .Literal(value)
+                    p.constraints.push(.ConstPin(base + l, value))
+                }
+                fields = [4, suffix(mode).to_u64(), input.len()]
+                for id in input { fields.push(id) }
+            }
+            .Select(t, a, b) => {
+                if compact {
+                    let delta = spare[t]
+                    spare[t] = NOWHERE
+                    if delta == NOWHERE {
+                        if row >= batch { fail .Capacity }
+                        let base = 32 * row + 4 * block
+                        block += 1
+                        if block == 6 {
+                            row += 1
+                            block = if row < hashes + adds { 2 } else { 0 }
+                        }
+                        write(mut p, base, t)
+                        spare[t] = base + 2
+                        delta = base + 1
+                    }
+                    p.cells[delta] = .Delta(a, b)
+                    selections.push([delta, a, b, start])
+                } else {
+                    let base = 32 * (hashes + mux / 6) + 4 * (mux % 6)
+                    mux += 1
+                    let cells = [t, a, b, start]
+                    for i in 0..4u64 { write(mut p, base + i, cells[i]) }
+                    p.constraints.push(.Mux(base))
+                }
+                fields = [5, t, a, b]
+            }
+            .Add(a, b) => {
+                let base = 32 * add
+                add += 1
+                let cells = [a, b, start, start + 1, start + 2]
+                for i in 0..5u64 { write(mut p, base + i, cells[i]) }
+                p.constraints.push(.Add64(base))
+                fields = [6, a, b]
+            }
+            .Difference(a, b) => fields = [7, a, b]
+            .Equal(a, b) => fields = [8, a, b]
+            .Xor(a, b, c) => fields = [9, a, b, c]
+        }
+        for field_ in fields { description.push_u64_le(field_) }
+        start += op_width(op)
+    }
+    let extra = finish_layout(ops, mut p, selections)?
+    let public_count = 0u64
+    for op in ops { if op is .Public { public_count += 1 } }
+    Blueprint {
+        ops: [], constraints: move p.constraints, public_count, key: leanpcs.shake320(description), batch, hashes,
+        extra: move extra, cells: move p.cells,
+    }
+}
+
+/// Resolve registers used only in linear constraints after fixing the nonlinear rows. Returns the extra outputs.
+priv fn finish_layout(ops: [Op], mut p: Placement, selections: [[u64; 4]]) -> Vec<u64> fails { BuildError } {
+    let free = 0u64
+    for id in 0..p.positions.len() {
+        if p.positions[id] != NOWHERE { continue }
+        loop {
+            if free == p.cells.len() { fail .Capacity }
+            let lane = free % 32
+            if p.cells[free] is .Free && (p.cells.len() < 32 * 256 || lane < 30) && (lane < 26 || lane >= 30) { break }
+            free += 1
+        }
+        p.cells[free] = .Wire(id)
+        p.positions[id] = free
+        free += 1
+    }
+    let at = p.positions[..]
+    // One placement equation for each delta cell and one equation per select opcode. Inputs and outputs can live
+    // anywhere in the table.
+    for s in selections {
+        p.constraints.push(.Delta([s[0], at[s[1]], at[s[2]]]))
+        p.constraints.push(.Select(s[0], at[s[1]], at[s[3]]))
+    }
+    let extra: Vec<u64> = []
+    let (start, public) = (0u64, 0u64)
+    for op in ops {
+        match op {
+            .Permute { full, .. } => if full { for l in 4..25u64 { extra.push(at[start + l]) } }
+            .Pack { parts, literal } => {
+                let moved = Vec.with_capacity<[u64; 4]>(parts.len())
+                for part in parts { moved.push([at[part[0]], part[1], part[2], part[3]]) }
+                p.constraints.push(.Pack { out: at[start], parts: move moved, literal })
+            }
+            .Extract(id, bit) => p.constraints.push(.Extract { out: at[start], from: at[id], bit })
+            .Constant(v) => p.constraints.push(.ConstPin(at[start], v))
+            .Bit => p.constraints.push(.Broadcast(at[start]))
+            .Public => {
+                p.constraints.push(.PublicPin(at[start], public))
+                public += 1
+            }
+            .Equal(a, b) => p.constraints.push(.Copy(at[a], at[b]))
+            .Xor(a, b, c) => p.constraints.push(.Xor([at[start], at[a], at[b], at[c]]))
+            _ => {}
+        }
+        start += op_width(op)
+    }
+    extra
+}
+
+/// Evaluate the relation against independently supplied public words.
+pub fn Blueprint.eval_native(bp: Blueprint, inputs: Inputs, public: [u64]) -> bool { run(bp, inputs, public) is .Some(_) }
+
+/// All registers, if the inputs satisfy the relation.
+priv fn run(bp: Blueprint, inputs: Inputs, public: [u64]) -> Option<Vec<u64>> {
+    let (word, bit, pin) = (0u64, 0u64, 0u64)
+    let v: Vec<u64> = []
+    for op in bp.ops {
+        match op {
+            .Private => {
+                if word == inputs.words.len() { return .None }
+                v.push(inputs.words[word])
+                word += 1
+            }
+            .Bit => {
+                if bit == inputs.bits.len() { return .None }
+                v.push(if inputs.bits[bit] { std.u64.MAX } else { 0 })
+                bit += 1
+            }
+            .Public => {
+                if pin == public.len() { return .None }
+                v.push(public[pin])
+                pin += 1
+            }
+            .Constant(value) => v.push(value)
+            .Permute { ids, full } => {
+                let s: [u64; 25] = [0; 25]
+                for i in 0..25u64 { s[i] = v[ids[i]] }
+                transcript.keccak_f1600(mut s)
+                for i in 0..if full { 25u64 } else { 4 } { v.push(s[i]) }
+            }
+            .Pack { parts, literal } => {
+                let x = literal
+                for p in parts { x ^= ((v[p[0]] >> p[1]) & (std.u64.MAX >> (64 - p[3]))) << p[2] }
+                v.push(x)
+            }
+            .Extract(id, i) => v.push(if (v[id] >> i) & 1 == 1 { std.u64.MAX } else { 0 })
+            .Hash { mode, input } => {
+                let block: [u64; 16] = [0; 16]
+                for i in 0..input.len() { block[i] = v[input[i]] }
+                for x in hash_words(mode, block[..input.len()]) { v.push(x) }
+            }
+            .Select(t, a, b) => v.push(if v[t] == 0 { v[a] } else { v[b] })
+            .Xor(a, b, c) => v.push(v[a] ^ v[b] ^ v[c])
+            .Add(a, b) => {
+                let sum = v[a].wrapping_add(v[b])
+                if sum < v[a] { return .None }
+                let carry = sum ^ v[a] ^ v[b]
+                v.push(sum)
+                v.push(carry)
+                v.push(carry >> 1)
+            }
+            .Difference(a, b) => {
+                if v[b] < v[a] { return .None }
+                v.push(v[b] - v[a])
+            }
+            .Equal(a, b) => if v[a] != v[b] { return .None }
+        }
+    }
+    if word != inputs.words.len() || bit != inputs.bits.len() || pin != public.len() { return .None }
+    .Some(move v)
+}

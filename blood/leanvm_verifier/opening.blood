@@ -79,7 +79,41 @@ pub layer Accelerator.Cpu: Accelerator {
 }
 
 /// An encoded oracle: its rows and their tree, here or on the device.
-pub struct Tree<R> { pub width: u64, pub table: Vec<u64>, pub merkle: Merkle<R>, pub resident: Option<u64>, pub root: R }
+pub struct Tree<R> {
+    pub width: u64
+    pub table: Vec<u64>
+    pub merkle: Merkle<R>
+    pub resident: Option<u64>
+    pub root: R
+    /// Set if only the roots of its tiles are kept. `table` is empty then.
+    pub streamed: Option<Streamed> = .None
+}
+
+/// What encodes the tiles of a base oracle again: the order of its lanes and the cosets, `2^rate` of them.
+@derive(Copy)
+pub struct Streamed { pub order: LeafOrder, pub rate: u64 }
+
+/// The rows of a base table that is stored lane by lane.
+pub fn interleave(words: [u64], order: LeafOrder) -> Vec<u64> needs { std.tasks.Tasks } requires words.len() % (64 * LANES) == 0 {
+    let table: Vec<u64> = Vec.filled(words.len(), 0)
+    let rows = words.len() / LANES
+    std.tasks.par_for_chunks_mut(mut table, 64 * LANES) { k, mut out =>
+        for lane in 0..LANES {
+            let (column, at) = (words[lane * rows + 64 * k..lane * rows + 64 * (k + 1)], order.lane(lane, LANES))
+            for i in 0..64u64 { out[i * LANES + at] = column[i] }
+        }
+    }
+    table
+}
+
+/// Append zeros up to `len` words.
+priv fn extend_zeros(mut table: Vec<u64>, len: u64) {
+    let zeros: Vec<u64> = Vec.filled(4096, 0)
+    table.reserve(len - table.len())
+    while table.len() + 4096 <= len { table.append_copy(zeros) }
+    table.reserve(len - table.len())
+    while table.len() < len { table.push(0) }
+}
 
 /// Encode a message of interleaved rows at rate `2^-rate`.
 pub fn Tree.build<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
@@ -93,7 +127,7 @@ pub fn Tree.build<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std
         for row in basis.rows { for j in 0..mu { flat.push(row[j]) } }
         if Accelerator.encode_tree(table, width, mu, rate, flat)? is .Some(handle) { return resident<S, R>(width, handle)? }
     }
-    table.append_copy(Vec.filled(table.len() * ((1u64 << rate) - 1), 0))
+    extend_zeros(mut table, table.len() << rate)
     encode_rows(mut table, width, mu, 0)
     if outer {
         if Accelerator.tree(table, width)? is .Some(handle) { return resident<S, R>(width, handle)? }
@@ -116,6 +150,104 @@ priv fn Tree.extension<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable 
     let table = Vec.with_capacity<u64>((width << mu) << rate)
     for c in coefficients { for x in c { table.push(x) } }
     Tree.build<S, R>(move table, width, mu, rate)?
+}
+
+/// Commit to a base table of at least `2^8` rows at rate `2^-rate`, but keep the tree only from the roots of its
+/// tiles up. [[Tree.open_words]] encodes the queried tiles again.
+pub fn Tree.stream<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    words: [u64], order: LeafOrder, rate: u64,
+) -> Tree<R> needs { std.tasks.Tasks } requires words.len() >= TILE_ROWS * LANES {
+    let (message, count) = (interleave(words, order), words.len() / (TILE_ROWS * LANES))
+    let mu = (words.len() / LANES).trailing_zeros()
+    let rows: Vec<u64> = Vec.filled(words.len(), 0)
+    let roots: Vec<R> = Vec.filled(count << rate, Duplex.leaf<S>([]))
+    for coset in 0..1u64 << rate {
+        copy_rows(mut rows, message)
+        let tiles = base_tiles(mut rows, mu, coset, [])
+        let encoded = rows[..]
+        std.tasks.par_for_chunks_mut(mut roots[coset * count..(coset + 1) * count], 1) { i, mut out =>
+            out[0] = tile_tree<S, R>(tiles.load(encoded, i)).root()
+        }
+    }
+    let merkle = Merkle.parents<S, R>([move roots])
+    let root = merkle.root()
+    Tree { width: LANES, table: [], merkle: move merkle, resident: .None, root, streamed: .Some(Streamed { order, rate }) }
+}
+
+priv fn copy_rows(mut rows: [u64], message: [u64]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut rows, COPY_BLOCK) { k, mut out =>
+        let _ = std.slice.copy_from(mut out, message[k * COPY_BLOCK..k * COPY_BLOCK + out.len()])
+    }
+}
+
+/// The tree of one tile, on the calling thread.
+priv fn tile_tree<S: Duplex<R>, R: std.Copy + std.Storable>(rows: [u64]) -> Merkle<R> {
+    let leaves: Vec<R> = Vec.filled(rows.len() / LANES, Duplex.leaf<S>([]))
+    hash_rows<S, R>(rows, LANES, mut leaves[..])
+    let levels: Vec<Vec<R>> = [move leaves]
+    while levels[levels.len() - 1].len() > 1 {
+        let parents: Vec<R> = Vec.filled(levels[levels.len() - 1].len() / 2, Duplex.leaf<S>([]))
+        hash_level<S, R>(levels[levels.len() - 1], mut parents[..])
+        levels.push(move parents)
+    }
+    Merkle { levels: move levels }
+}
+
+/// A tile that a query needs, encoded again.
+priv struct Tile<R> { index: u64, rows: Vec<u64>, merkle: Merkle<R> }
+
+/// [[Tree.open]] for a tree whose base table is `words`. Gives the same bytes for a streamed tree.
+pub fn Tree.open_words<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    t: Tree<R>, words: [u64], positions: [u64], mut back: Vec<u8>,
+) needs { std.tasks.Tasks, Accelerator } fails { VerifierError } {
+    let .Some(how) = t.streamed else { return t.open<S, R>(positions, mut back)? }
+    let active = positions.to_vec()
+    std.slice.sort_u64(mut active)
+    active.dedup()
+    let size = words.len() / LANES
+    let (message, count) = (interleave(words, how.order), size / TILE_ROWS)
+    let rows: Vec<u64> = Vec.filled(words.len(), 0)
+    // Rows precede siblings, and those go level by level across all tiles.
+    let levels: Vec<Vec<u8>> = Vec.filled(TILE_BITS, [])
+    let top: Vec<u64> = []
+    let next = 0u64
+    while next < active.len() {
+        let coset = active[next] / size
+        let (include, wanted): (Vec<bool>, Vec<u64>) = (Vec.filled(count, false), [])
+        for p in active[next..] {
+            if p / size != coset { break }
+            let tile = p % size / TILE_ROWS
+            if !include[tile] {
+                include[tile] = true
+                wanted.push(tile)
+            }
+        }
+        copy_rows(mut rows, message)
+        let tiles = base_tiles(mut rows, size.trailing_zeros(), coset, include)
+        let encoded = rows[..]
+        let opened = std.tasks.par_map(wanted) { i =>
+            let finished = tiles.load(encoded, i)
+            let merkle = tile_tree<S, R>(finished)
+            Tile { index: i, rows: move finished, merkle: move merkle }
+        }
+        for tile in opened {
+            let first = (coset * count + tile.index) * TILE_ROWS
+            top.push(coset * count + tile.index)
+            let nodes: Vec<u64> = []
+            while next < active.len() && active[next] < first + TILE_ROWS {
+                let at = active[next] - first
+                push_row(mut back, tile.rows[at * LANES..(at + 1) * LANES])
+                nodes.push(at)
+                next += 1
+            }
+            for k in 0..TILE_BITS {
+                missing_siblings<S, R>(tile.merkle.levels[k], nodes, mut levels[k])
+                climb(mut nodes)
+            }
+        }
+    }
+    for level in levels { back.push_bytes(level) }
+    t.merkle.siblings<S, R>(move top, mut back)
 }
 
 /// Append the rows at `positions` and their missing siblings to a proof written backwards.
@@ -282,6 +414,8 @@ priv fn Writer.lanes<S: Duplex<R> + std.Storable, R>(
 
 /// Rows per job when 64 lanes are combined.
 const LANE_BLOCK: u64 = 1024
+/// Words per job of a copy.
+const COPY_BLOCK: u64 = 1u64 << 16
 /// Elements per job of the other loops.
 const PAR_BLOCK: u64 = 2048
 
@@ -322,7 +456,7 @@ priv fn contract_columns(words: [u64], weights: [[u64; 3]]) -> Vec<[u64; 3]> nee
 }
 
 /// The constant and the quadratic coefficient of a round.
-priv fn messages(table: [[u64; 3]], weights: [[u64; 3]]) -> [[u64; 3]; 2] needs { std.tasks.Tasks } {
+pub fn messages(table: [[u64; 3]], weights: [[u64; 3]]) -> [[u64; 3]; 2] needs { std.tasks.Tasks } {
     if table.len() % 4 != 0 {
         let (a, b, c, d) = (table[0], table[1], weights[0], weights[1])
         return [cubic(a, c), cubic(xor3(a, b), xor3(c, d))]
@@ -344,7 +478,7 @@ priv fn messages(table: [[u64; 3]], weights: [[u64; 3]]) -> [[u64; 3]; 2] needs 
 }
 
 /// Fold neighbours by a challenge.
-priv fn fold(values: [[u64; 3]], coin: [u64; 3]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+pub fn fold(values: [[u64; 3]], coin: [u64; 3]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
     let out: Vec<[u64; 3]> = Vec.filled(values.len() / 2, [0u64; 3])
     if out.len() == 1 {
         out[0] = xor3(values[0], cubic(coin, xor3(values[0], values[1])))
@@ -363,7 +497,7 @@ priv fn fold(values: [[u64; 3]], coin: [u64; 3]) -> Vec<[u64; 3]> needs { std.ta
 
 /// `scalar * eq(i, point)` for every `i`. Large tables are a parallel product of the table of the high
 /// coordinates and that of the low ones.
-priv fn eq_table(point: [[u64; 3]], scalar: [u64; 3]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+pub fn eq_table(point: [[u64; 3]], scalar: [u64; 3]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
     let low = 11u64
     if point.len() <= low { return tensor(point, scalar) }
     let high = tensor(point[low..], scalar)
@@ -419,14 +553,7 @@ pub fn Guest.new(
 ) -> Guest needs { Trace, std.tasks.Tasks, Accelerator } fails { VerifierError } {
     require(words.len() == 1u64 << GUEST_LOG, .BytecodeShape)?
     require(validated_iv(words)?.bytes == iv, .BytecodeShape)?
-    let table: Vec<u64> = Vec.filled(words.len(), 0)
-    let (rows, source) = (words.len() / LANES, words[..])
-    std.tasks.par_for_chunks_mut(mut table, 64 * LANES) { k, mut out =>
-        for lane in 0..LANES {
-            let column = source[lane * rows + 64 * k..lane * rows + 64 * (k + 1)]
-            for i in 0..64u64 { out[i * LANES + LANES - 1 - lane] = column[i] }
-        }
-    }
+    let table = interleave(words, .Descending)
     let tree = Tree.build<Sponge, transcript.poseidon2.Digest>(move table, LANES, GUEST_LOG - INITIAL_FOLDING_FACTOR, 4)?
     Guest { words: move words, iv, tree: move tree }
 }
@@ -496,7 +623,7 @@ priv fn Writer.chain<S: Duplex<R> + std.Storable, R: std.Copy + std.Storable + s
         if i + 1 == levels {
             for x in pair.table { w.scalar(x) }
             let queries = w.queries(depth, config.queries[i], config.shape.grind)?
-            open_last<S, R>(current, first, queries, mut w.back)?
+            open_last<S, R>(current, first, words, queries, mut w.back)?
             for _ in 0..mu { w.fold(mut pair, 0)? }
         } else {
             let next = Tree.extension<S, R>(pair.table, mu - config.folds[i + 1], config.log_inv_rates[i + 1])?
@@ -505,11 +632,11 @@ priv fn Writer.chain<S: Duplex<R> + std.Storable, R: std.Copy + std.Storable + s
             for _ in 0..mu { point.push(w.sponge.sample().limbs()) }
             w.scalar(weighted_total(pair.table, eq_table(point, [1, 0, 0])))
             let queries = w.queries(depth, config.queries[i], config.shape.grind)?
-            open_last<S, R>(current, first, queries, mut w.back)?
+            open_last<S, R>(current, first, words, queries, mut w.back)?
             let lambda = w.sponge.sample().limbs()
             glue(mut pair.weights[..], point, lambda, queries)
             if i == 0 && other.len() > 0 {
-                other_tree.open<S, R>(queries, mut w.back)?
+                other_tree.open_words<S, R>(other, queries, mut w.back)?
                 view_.queries = move queries
             }
             for t in move std.mem.take(mut current) { Tree.release(move t) }
@@ -522,11 +649,15 @@ priv fn Writer.chain<S: Duplex<R> + std.Storable, R: std.Copy + std.Storable + s
     Opening { bytes: move bytes, view_: move view_ }
 }
 
-/// Open the one tree of `current`, or `first`.
-priv fn open_last<S: Duplex<R>, R: std.Copy>(
-    current: [Tree<R>], first: Tree<R>, queries: [u64], mut back: Vec<u8>,
-) needs { Accelerator } fails { VerifierError } {
-    if current.len() > 0 { current[0].open<S, R>(queries, mut back)? } else { first.open<S, R>(queries, mut back)? }
+/// Open the one tree of `current`, or `first` with its base table.
+priv fn open_last<S: Duplex<R>, R: std.Copy + std.Storable + std.Shareable + std.Portable>(
+    current: [Tree<R>], first: Tree<R>, words: [u64], queries: [u64], mut back: Vec<u8>,
+) needs { std.tasks.Tasks, Accelerator } fails { VerifierError } {
+    if current.len() > 0 {
+        current[0].open<S, R>(queries, mut back)?
+    } else {
+        first.open_words<S, R>(words, queries, mut back)?
+    }
 }
 
 /// The inner product of two tables.

@@ -1,0 +1,228 @@
+namespace sdk
+
+// Vectors from an independent Keccak-256, shared with `contracts/test/StarkryoshkaApp.t.sol`.
+test "Keccak public hash vectors" {
+    assert gkr_keccak.BLUEPRINT_KECCAK_DOMAIN == b"starkryoshka/blueprint/keccak/v1"
+    let (empty, sequence): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 1..15u64 { sequence.push(i) }
+    assert std.enc.hex_32(gkr_keccak.blueprint_keccak_hash(empty)) == "1005981599a0279bcdd202182baa69199056e2d7a11e6e76d8373b6b08fed98d"
+    assert std.enc.hex_32(gkr_keccak.blueprint_keccak_hash([1])) == "281c70149b4143ab7c9a4c2d02bc00fc3bcda65239abfac97a420ef2a9fab9e6"
+    assert std.enc.hex_32(gkr_keccak.blueprint_keccak_hash([0x0102_0304_0506_0708, std.u64.MAX, 0, 10]))
+        == "10224957d1bf360af2290479e947b401f74ff0b8bbf53fb2abd6b9f5d705dff5"
+    // 144 bytes with the domain, so this spans two blocks.
+    assert std.enc.hex_32(gkr_keccak.blueprint_keccak_hash(sequence)) == "3ae322fdd9565a23d80d76a5c3a41f4445dd5afd763e17b0f526b78cf94e367d"
+}
+
+/// A private word of at most a public limit.
+priv fn bounded() -> gkr_keccak.Blueprint fails { gkr_keccak.BuildError } {
+    let c = gkr_keccak.CircuitBuilder.new()
+    let (value, limit) = (c.private_word64(), c.public_word64())
+    c.assert_le64(value, limit)
+    c.compile()?
+}
+
+priv fn refused<T>(r: Result<T, leanvm_verifier.VerifierError>, want: leanvm_verifier.VerifierError) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => e == want
+    }
+}
+
+/// Every cut of an encoding, and what the two decoders say about it.
+priv fn bad_cuts(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for len in [0u64, 7, 15, 16, bytes.len() / 2, bytes.len() - 1] { out.push(bytes[..len].to_vec()) }
+    let long = bytes.to_vec()
+    long.push(0)
+    out.push(move long)
+    out
+}
+
+// Keys and proofs cross a process boundary as bytes and still verify.
+test "encoded keys and proofs verify after decoding" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let witness = gkr_keccak.Inputs { words: [7], bits: [] }
+        let key = Poseidon2Goldilocks.preprocess(bounded()?)?
+        let (vk, proof) = (Poseidon2Goldilocks.encode_key(key.vk()), Poseidon2Goldilocks.encode_proof(Poseidon2Goldilocks.prove_succinct(key, witness, [10])?))
+        let light = Poseidon2Rate4.preprocess(bounded()?)?
+        let (light_vk, light_proof) = (Poseidon2Rate4.encode_key(light.vk()), Poseidon2Rate4.encode_proof(Poseidon2Rate4.prove_succinct(light, witness, [10])?))
+        let plain = Shake256_320.preprocess(bounded()?)?
+        let (plain_vk, plain_proof) = (Shake256_320.encode_key(plain.vk()), Shake256_320.encode_proof(Shake256_320.prove_succinct(plain, witness, [10])?))
+
+        let (a, x) = (Poseidon2Goldilocks.decode_key(vk)?, Poseidon2Goldilocks.decode_proof(proof)?)
+        assert a == key.vk() && a.commitment() == key.vk().commitment()
+        assert Poseidon2Goldilocks.encode_key(a) == vk && Poseidon2Goldilocks.encode_proof(x) == proof
+        Poseidon2Goldilocks.verify_succinct(a, [10], x)?
+        assert (try Poseidon2Goldilocks.verify_succinct(a, [11], x)) is .Err(_)
+        let (b, y) = (Poseidon2Rate4.decode_key(light_vk)?, Poseidon2Rate4.decode_proof(light_proof)?)
+        assert b == light.vk() && Poseidon2Rate4.encode_key(b) == light_vk && Poseidon2Rate4.encode_proof(y) == light_proof
+        Poseidon2Rate4.verify_succinct(b, [10], y)?
+        assert (try Poseidon2Rate4.verify_succinct(b, [11], y)) is .Err(_)
+        let (d, z) = (Shake256_320.decode_key(plain_vk)?, Shake256_320.decode_proof(plain_proof)?)
+        assert d == plain.vk() && Shake256_320.encode_key(d) == plain_vk && Shake256_320.encode_proof(z) == plain_proof
+        Shake256_320.verify_succinct(d, [10], z)?
+        assert (try Shake256_320.verify_succinct(d, [11], z)) is .Err(_)
+
+        // Encodings of another rate, of another length and of another version.
+        assert refused(try Poseidon2Goldilocks.decode_key(light_vk), .PcsInverseRate)
+        assert refused(try Poseidon2Rate4.decode_key(vk), .PcsInverseRate)
+        assert refused(try Poseidon2Goldilocks.decode_proof(light_proof), .PcsInverseRate)
+        assert refused(try Poseidon2Rate4.decode_proof(proof), .PcsInverseRate)
+        for cut in bad_cuts(vk) { assert refused(try Poseidon2Goldilocks.decode_key(cut), .LengthMismatch) }
+        for cut in bad_cuts(light_vk) { assert refused(try Poseidon2Rate4.decode_key(cut), .LengthMismatch) }
+        for cut in bad_cuts(proof) { assert refused(try Poseidon2Goldilocks.decode_proof(cut), .LengthMismatch) }
+        for cut in bad_cuts(light_proof) { assert refused(try Poseidon2Rate4.decode_proof(cut), .LengthMismatch) }
+        // The last byte of the tag is its version. A key is not a proof.
+        assert refused(try Poseidon2Goldilocks.decode_proof(vk), .EncodingVersion)
+        let (bad_vk, bad_proof, out_of_range) = (vk.clone(), proof.clone(), vk.clone())
+        bad_vk[7] += 1
+        bad_proof[7] += 1
+        assert refused(try Poseidon2Goldilocks.decode_key(bad_vk), .EncodingVersion)
+        assert refused(try Poseidon2Goldilocks.decode_proof(bad_proof), .EncodingVersion)
+        light_vk[7] += 1
+        light_proof[7] += 1
+        assert refused(try Poseidon2Rate4.decode_key(light_vk), .EncodingVersion)
+        assert refused(try Poseidon2Rate4.decode_proof(light_proof), .EncodingVersion)
+        // The index dimension is the last word. Keep it out of range.
+        let at = out_of_range.len() - 8
+        out_of_range[at] = 27
+        assert refused(try Poseidon2Goldilocks.decode_key(out_of_range), .InvalidCircuitShape)
+    }
+}
+
+/// Prove directly and with an index, and reject both proofs for every changed public word. Returns the indexed key.
+priv fn round_trip<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    move circuit: gkr_keccak.Blueprint, witness: gkr_keccak.Inputs, public: [u64],
+) -> gkr_keccak.BlueprintKey<R> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random, std.test.Asserts,
+} fails { gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let direct = circuit.prove<H, S, R>(witness, public)?
+    circuit.verify<H, S, R>(public, direct)?
+    let key = gkr_keccak.Blueprint.preprocess<H, S, R>(move circuit)?
+    let (vk, indexed) = (key.vk(), key.prove_succinct<H, S, R>(witness, public)?)
+    vk.verify_succinct<H, S, R>(public, indexed)?
+    let changed = public.to_vec()
+    for i in 0..public.len() {
+        changed[i] ^= 1
+        assert (try key.program().verify<H, S, R>(changed, direct)) is .Err(_)
+        assert (try vk.verify_succinct<H, S, R>(changed, indexed)) is .Err(_)
+        changed[i] ^= 1
+    }
+    key
+}
+
+/// The preimage of a public digest.
+priv fn hashed_word() -> gkr_keccak.Blueprint fails { gkr_keccak.BuildError } {
+    let c = gkr_keccak.CircuitBuilder.new()
+    let word = c.private_word64()
+    let (digest, expected) = (c.keccak256([word]), c.public_digest())
+    c.assert_eq_digest(digest, expected)
+    c.compile()?
+}
+
+// The application hash and public words stay fixed across proof suites.
+test "the same Keccak circuit across suites" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let (witness, public) = (gkr_keccak.Inputs { words: [42], bits: [] }, sdk.common.keccak([42]))
+        let _ = round_trip<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(hashed_word()?, witness, public)?
+        let _ = round_trip<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(hashed_word()?, witness, public)?
+        let _ = round_trip<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(hashed_word()?, witness, public)?
+        // The short names take and give the same proofs.
+        let circuit = hashed_word()?
+        Poseidon2Goldilocks.verify(circuit, public, Poseidon2Goldilocks.prove(circuit, witness, public)?)?
+        Poseidon2Rate4.verify(circuit, public, Poseidon2Rate4.prove(circuit, witness, public)?)?
+        Shake256_320.verify(circuit, public, Shake256_320.prove(circuit, witness, public)?)?
+    }
+}
+
+priv struct Transition { circuit: gkr_keccak.Blueprint, witness: gkr_keccak.Inputs, public: Vec<u64>, start: u64 }
+
+/// A commitment to a tree of depth two with this right leaf, computed without the frontier algorithm.
+priv fn committed(left: [u64; 4], right: [u64; 4], count: u64) -> [u64; 4] {
+    let parent = sdk.common.keccak(sdk.common.joined([left[..], right[..]]))
+    let empty = sdk.common.keccak([0; 8])
+    let raw = sdk.common.keccak(sdk.common.joined([parent[..], empty[..]]))
+    sdk.common.keccak(sdk.common.joined([sdk.common.words(b"front/v1")[..], raw[..], [count][..]]))
+}
+
+/// Verify a signature, select and add amounts, and append a leaf that binds both to a tree.
+priv fn transition() -> Transition needs { std.sys.Fs } fails { gkr_keccak.BuildError, std.sys.IoError, std.Malformed } {
+    let (public, words) = sdk.common.sample_signature()?
+    let c = gkr_keccak.CircuitBuilder.new()
+    let key = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let message = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let signature: Vec<gkr_keccak.Word64> = []
+    for _ in 0..words.len() { signature.push(c.private_word64()) }
+    gkr_keccak.verify_lean_sphincs(mut c, gkr_keccak.LeanSphincsParams.STANDARD, key, message, signature)
+
+    let start = words.len()
+    let (a, b) = (c.private_word96(), c.private_word96())
+    let choose = c.private_bit()
+    let selected = c.select_word96(choose, b, a)
+    let sum = c.checked_add96(selected, b)
+    let (count, limit) = (c.public_word64(), c.public_word96())
+    c.assert_le96(sum, limit)
+    let frontier = [c.private_digest(), c.const_digest([0; 32])]
+    let (before, old) = (c.merkle_frontier_root_bound(.Keccak256, frontier, count), c.public_digest())
+    c.assert_eq_digest(before, old)
+    // Eighteen words cross the Keccak rate boundary. Commit the verified key and message, selected amount, total and
+    // previous leaf together.
+    let input = key[..].to_vec()
+    for part in [message[..], selected.words()[..], sum.words()[..], frontier[0][..]] { for w in part { input.push(w) } }
+    let leaf = c.keccak256(input)
+    let next = c.merkle_frontier_append(.Keccak256, mut frontier, count, leaf)
+    let (after, new) = (c.merkle_frontier_root_bound(.Keccak256, frontier, next), c.public_digest())
+    c.assert_eq_digest(after, new)
+
+    let (left, first, second, total): ([u64; 4], [u64; 2], [u64; 2], [u64; 2]) = ([9; 4], [std.u64.MAX, 0], [3, 0], [2, 1])
+    let appended = sdk.common.keccak(sdk.common.joined([public[..], first[..], total[..], left[..]]))
+    for x in sdk.common.joined([first[..], second[..], left[..]]) { words.push(x) }
+    public.push(1)
+    for x in sdk.common.joined([total[..], committed(left, [0; 4], 1)[..], committed(left, appended, 2)[..]]) { public.push(x) }
+    Transition { circuit: c.compile()?, witness: gkr_keccak.Inputs { words: move words, bits: [true] }, public: move public, start }
+}
+
+/// Neither native evaluation nor a prover accepts a changed transition.
+priv fn check_transition<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>() needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random, std.sys.Fs,
+    std.test.Asserts,
+} fails { gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed } {
+    let t = transition()?
+    let (witness, public, start) = (move t.witness, move t.public, t.start)
+    let key = round_trip<H, S, R>(move t.circuit, witness, public)?
+    // Signature, overflow of the high limb after carry, prior frontier, selection.
+    for change in [[0u64, 1], [start + 1, 0xffff_ffff], [start + 4, 1], [std.u64.MAX, 0]] {
+        let (i, bad) = (change[0], witness.clone())
+        if i == std.u64.MAX { bad.bits[0] = false } else { bad.words[i] ^= change[1] }
+        assert !key.program().eval_native(bad, public)
+        assert (try key.program().prove<H, S, R>(bad, public)) is .Err(.Witness)
+        assert (try key.prove_succinct<H, S, R>(bad, public)) is .Err(.Witness)
+    }
+    // Message, count, bound below the total, old root and new root.
+    for i in [5u64, 10, 12, 13, 17] {
+        let bad = public.clone()
+        bad[i] ^= 1
+        assert !key.program().eval_native(witness, bad)
+        assert (try key.program().prove<H, S, R>(witness, bad)) is .Err(.Witness)
+        assert (try key.prove_succinct<H, S, R>(witness, bad)) is .Err(.Witness)
+    }
+}
+
+test "signed frontier transition" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        check_transition<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+        check_transition<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+    }
+}

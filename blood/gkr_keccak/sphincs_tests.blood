@@ -1,0 +1,340 @@
+/// leanSPHINCS against an independent byte-oriented reference. The standard vector is from leanVM 6a633f64
+/// `lean_sphincs/tests/lean_sphincs/known_answer.hex` (MIT OR Apache-2.0), seed byte i = (37 i + 11) mod 256.
+namespace gkr_keccak
+
+/// An address of the reference.
+@derive(Copy)
+priv struct Site { seed: [u8; 20], layer: u8, tree: u64, leaf: u64 }
+
+priv fn push_be32(mut out: Vec<u8>, x: u64) { for i in 0..4u64 { out.push(((x >> (24 - 8 * i)) & 255).to_u8()) } }
+
+/// The first 20 bytes of Keccak-256.
+priv fn node_of(bytes: [u8]) -> [u8; 20] {
+    let (digest, out) = (std.crypto.keccak256(bytes), [0u8; 20])
+    for i in 0..20u64 { out[i] = digest[i] }
+    out
+}
+
+/// The tweakable hash.
+priv fn Site.th(a: Site, kind: u8, x: u64, y: u64, data: [u8]) -> [u8; 20] {
+    let bytes = a.seed.to_vec()
+    bytes.push(a.layer)
+    push_be32(mut bytes, a.tree >> 32)
+    push_be32(mut bytes, a.tree & 0xffff_ffff)
+    bytes.push(kind)
+    for v in [if kind == 2 { 0 } else { a.leaf }, x, y] { push_be32(mut bytes, v) }
+    bytes.push_bytes(data)
+    node_of(bytes)
+}
+
+/// Climb a path of siblings.
+priv fn Site.climb(a: Site, kind: u8, index: u64, leaf: [u8; 20], path: [u8]) -> [u8; 20] {
+    let (i, node) = (index, leaf)
+    for z in 0..path.len() / 20 {
+        let (sibling, pair): ([u8], Vec<u8>) = (path[20 * z..20 * (z + 1)], [])
+        if i & 1 == 0 {
+            pair.push_bytes(node)
+            pair.push_bytes(sibling)
+        } else {
+            pair.push_bytes(sibling)
+            pair.push_bytes(node)
+        }
+        i >>= 1
+        node = a.th(kind, z + 1, i, pair)
+    }
+    node
+}
+
+/// Steps `from` to `to` of chain `i`.
+priv fn Site.chain(a: Site, i: u64, from: u64, to: u64, start: [u8]) -> [u8; 20] {
+    let node = [0u8; 20]
+    for k in 0..20u64 { node[k] = start[k] }
+    for j in from..to { node = a.th(0, i, j, node) }
+    node
+}
+
+/// The digits of a layer. None if they miss the sum.
+priv fn Site.digits(a: Site, node: [u8; 20], counter: [u8], chains: u64, target: u64) -> Option<Vec<u64>> {
+    let message = node.to_vec()
+    message.push_bytes(counter)
+    let (encoding, digits, sum): ([u8; 20], Vec<u64>, u64) = (a.th(7, 0, 0, message), [], 0)
+    for i in 0..chains {
+        let byte = encoding[i / 2].to_u64()
+        digits.push(if i % 2 == 0 { byte >> 4 } else { byte & 15 })
+        sum += digits[i]
+    }
+    if sum == target { .Some(move digits) } else { .None }
+}
+
+priv fn message_digest(r: [u8], pk: [u8], m: [u8]) -> [u8; 32] {
+    let bytes = r.to_vec()
+    bytes.push_bytes(pk)
+    bytes.push_bytes(b"\x00\x12leanSPHINCS:160-v1")
+    bytes.push_bytes(m)
+    std.crypto.keccak256(bytes)
+}
+
+/// Bottom tree and leaf index of a message digest.
+priv fn position(p: LeanSphincsParams, d: [u8; 32]) -> (u64, u64) {
+    let (at, tree) = ((p.a * p.k + 7) / 8, 0u64)
+    for i in 0..4u64 { tree = (tree << 8) | d[at + i].to_u64() }
+    (tree % (1u64 << (p.heights[1] + p.heights[2])), d[at + 4].to_u64() % (1u64 << p.heights[0]))
+}
+
+priv fn forest_index(p: LeanSphincsParams, d: [u8; 32], c: u64) -> u64 {
+    let x = c
+    for j in c * p.a..(c + 1) * p.a { x = 2 * x + ((d[j / 8].to_u64() >> (7 - j % 8)) & 1) }
+    x
+}
+
+/// The digits of a valid signature, whose layers have these digit sums. None for an invalid one.
+priv fn verify_signature(p: LeanSphincsParams, targets: [u64; 3], x: Signature) -> Option<Vec<u64>> {
+    let (sig, at) = (x.sig[..], 20u64)
+    let d = message_digest(sig[..20], x.pk, x.m)
+    let (tree, leaf) = position(p, d)
+    let site = Site { seed: [0; 20], layer: 0, tree, leaf }
+    for i in 0..20u64 { site.seed[i] = x.pk[i] }
+    let roots: Vec<u8> = []
+    for c in 0..p.k {
+        let index = forest_index(p, d, c)
+        let node = site.th(3, 0, index, sig[at..at + 20])
+        roots.push_bytes(site.climb(3, index, node, sig[at + 20..at + 20 + 20 * p.a]))
+        at += 20 + 20 * p.a
+    }
+    let (signed, all): ([u8; 20], Vec<u64>) = (site.th(4, 0, 0, roots), [])
+    for layer in 0..3u64 {
+        let h = p.heights[layer]
+        site.layer = layer.to_u8()
+        if layer > 0 {
+            site.leaf = site.tree % (1u64 << h)
+            site.tree >>= h
+        }
+        let .Some(digits) = site.digits(signed, sig[at..at + 4], p.chains, targets[layer]) else { return .None }
+        at += 4
+        let ends: Vec<u8> = []
+        for i in 0..p.chains {
+            ends.push_bytes(site.chain(i, digits[i], 15, sig[at..at + 20]))
+            at += 20
+        }
+        all.append_copy(digits)
+        signed = site.climb(2, site.leaf, site.th(1, 0, 0, ends), sig[at..at + 20 * h])
+        at += 20 * h
+    }
+    if at == sig.len() && x.pk[20..] == signed[..] { .Some(move all) } else { .None }
+}
+
+priv struct Signature { pk: Vec<u8>, m: Vec<u8>, sig: Vec<u8> }
+
+/// The root over a layer's one-time key with fixed siblings.
+priv fn layer_root(p: LeanSphincsParams, site: Site) -> [u8; 20] {
+    let ends: Vec<u8> = []
+    for i in 0..p.chains { ends.push_bytes(site.chain(i, 0, 15, chain_secret(site.layer, i))) }
+    site.climb(2, site.leaf, site.th(1, 0, 0, ends), Vec.filled(20 * p.heights[site.layer.to_u64()], 9u8))
+}
+
+priv fn chain_secret(layer: u8, i: u64) -> [u8; 20] { [(layer.to_u64() * 40 + i).to_u8(); 20] }
+
+/// A deterministic, synthetic signer. Paths use fixed siblings, so each layer signs whatever root lies below it. Only the
+/// top leaf fixes the key's root: keep leaf zero and choose R to address it. Targets are digit sums per layer.
+priv fn sign(p: LeanSphincsParams, targets: [u64; 3], m: [u8]) -> Signature {
+    let top = Site { seed: [3; 20], layer: 2, tree: 0, leaf: 0 }
+    let pk = top.seed.to_vec()
+    pk.push_bytes(layer_root(p, top))
+    let (sig, d, nonce): (Vec<u8>, [u8; 32], u64) = ([], [0; 32], 0)
+    loop {
+        sig = Vec.filled(20, 0u8)
+        for i in 0..4u64 { sig[i] = ((nonce >> (8 * i)) & 255).to_u8() }
+        d = message_digest(sig, pk, m)
+        if position(p, d).0 >> p.heights[1] == 0 { break }
+        nonce += 1
+    }
+    let (tree, leaf) = position(p, d)
+    let (site, roots): (Site, Vec<u8>) = (Site { seed: top.seed, layer: 0, tree, leaf }, [])
+    for c in 0..p.k {
+        let (index, secret, path) = (forest_index(p, d, c), [c.to_u8(); 20], Vec.filled(20 * p.a, 7u8))
+        roots.push_bytes(site.climb(3, index, site.th(3, 0, index, secret), path))
+        sig.push_bytes(secret)
+        sig.push_bytes(path)
+    }
+    let signed = site.th(4, 0, 0, roots)
+    for layer in 0..3u64 {
+        let h = p.heights[layer]
+        site.layer = layer.to_u8()
+        if layer > 0 {
+            site.leaf = site.tree % (1u64 << h)
+            site.tree >>= h
+        }
+        let counter = 0u64
+        loop {
+            let bytes: Vec<u8> = []
+            push_be32(mut bytes, counter)
+            if site.digits(signed, bytes, p.chains, targets[layer]) is .Some(digits) {
+                sig.push_bytes(bytes)
+                for i in 0..p.chains { sig.push_bytes(site.chain(i, 0, digits[i], chain_secret(site.layer, i))) }
+                break
+            }
+            counter += 1
+        }
+        sig.push_bytes(Vec.filled(20 * h, 9u8))
+        signed = layer_root(p, site)
+    }
+    Signature { pk: move pk, m: m.to_vec(), sig: move sig }
+}
+
+priv fn signed(p: LeanSphincsParams, byte: u8) -> Signature { sign(p, [p.target; 3], [byte; 40]) }
+
+/// The upstream vector.
+priv fn upstream_signature() -> Signature needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("../core/gkr-keccak/src/edsl/lean_sphincs_160.hex")?
+    let (lines, m): (Vec<Vec<u8>>, Vec<u8>) = ([], [])
+    for line in text.lines() { lines.push(std.enc.hex_decode_vec(line)?) }
+    for i in 0..40u64 { m.push(((7 * i + 3) & 255).to_u8()) }
+    Signature { pk: lines[0].clone(), m: move m, sig: lines[1].clone() }
+}
+
+/// Little-endian words of padded bytes.
+priv fn packed_words(bytes: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled((bytes.len() + 7) / 8, 0)
+    for i in 0..bytes.len() { out[i / 8] |= bytes[i].to_u64() << (8 * (i % 8)) }
+    out
+}
+
+/// The circuit is compiled before any key, message or signature is known.
+priv fn signature_circuit(p: LeanSphincsParams) -> Blueprint fails { BuildError } {
+    let c = CircuitBuilder.new()
+    let key = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let message = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let s: Vec<Word64> = []
+    for _ in 0..(p.signature_bytes() + 7) / 8 { s.push(c.private_word64()) }
+    verify_lean_sphincs(mut c, p, key, message, s)
+    c.compile()?
+}
+
+priv fn public_words(x: Signature) -> Vec<u64> {
+    let out = packed_words(x.pk)
+    out.append_copy(packed_words(x.m))
+    out
+}
+
+priv fn signature_example(p: LeanSphincsParams, x: Signature) -> Example fails { BuildError } {
+    Example { bp: signature_circuit(p)?, inputs: inputs_of(packed_words(x.sig), []), public: public_words(x) }
+}
+
+test "circuit keys match the Rust builder" {
+    assert std.enc.hex_str(signature_circuit(LeanSphincsParams.STANDARD)?.verifying_key()) == KEY_SPHINCS
+    assert std.enc.hex_str(signature_circuit(LeanSphincsParams.TEST)?.verifying_key()) == KEY_TINY
+}
+
+/// All cases share one circuit and one indexed key.
+priv fn check_signatures(p: LeanSphincsParams, cases: [Signature]) needs {
+    std.tasks.Tasks, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.test.Asserts,
+} fails { BuildError, leanvm_verifier.VerifierError, ProverError, Missing } {
+    let key = Blueprint.preprocess<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(signature_circuit(p)?)?
+    let (bp, seen): (view Blueprint, Vec<Vec<u64>>) = (key.program(), [])
+    for x in cases {
+        let .Some(digits) = verify_signature(p, [p.target; 3], x) else { fail Missing.Value }
+        for other in seen { assert other != digits }
+        seen.push(move digits)
+        let (w, public) = (inputs_of(packed_words(x.sig), []), public_words(x))
+        assert bp.eval_native(w, public)
+        let .Some(direct) = rate4(bp, w, public) else { fail Missing.Value }
+        assert accepts(bp, public, direct)
+        let indexed = prove_indexed<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(key, w, public, [8; 32])?
+        key.vk.verify_succinct<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, indexed)?
+        for i in 0..public.len() {
+            let bad = public.clone()
+            bad[i] ^= 1
+            assert !accepts(bp, bad, direct)
+            assert rejects<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(key.vk, bad, indexed)
+        }
+    }
+    // Offsets in the unpadded byte stream, independently of circuit packing: the key's seed and root, the message, then
+    // R, a secret and a path of FORS, the counter, the first chain, and the first and the last path of the hypertree.
+    let (x, counter) = (cases[0].clone(), 20 * (1 + p.k * (p.a + 1)))
+    for site in [
+        [0u64, 0], [0, 20], [1, 0], [2, 0], [2, 20], [2, 40], [2, counter], [2, counter + 4],
+        [2, counter + 4 + 20 * p.chains], [2, x.sig.len() - 1],
+    ] {
+        let bad = x.clone()
+        if site[0] == 0 { bad.pk[site[1]] ^= 1 } else if site[0] == 1 { bad.m[site[1]] ^= 1 } else { bad.sig[site[1]] ^= 1 }
+        assert verify_signature(p, [p.target; 3], bad) is .None
+        assert refuses(key, inputs_of(packed_words(bad.sig), []), public_words(bad))
+    }
+    // The four padding bytes of the last signature word must be zero.
+    for bit in [32u64, 63] {
+        let w = inputs_of(packed_words(x.sig), [])
+        let last = w.words.len() - 1
+        w.words[last] ^= 1u64 << bit
+        assert refuses(key, w, public_words(x))
+    }
+    // Salts that miss the digit sum by one in a single layer. All hashes and the root still agree under the signer's
+    // targets, so each layer's own sum check must reject.
+    for layer in 0..3u64 {
+        let targets = [p.target; 3]
+        targets[layer] -= 1
+        let y = sign(p, targets, x.m)
+        assert verify_signature(p, targets, y) is .Some(_)
+        assert verify_signature(p, [p.target; 3], y) is .None
+        assert refuses(key, inputs_of(packed_words(y.sig), []), public_words(y))
+    }
+    // With all layers off by one, a circuit with that target accepts the same inputs. Only the sum checks separate the
+    // two circuits.
+    let other = LeanSphincsParams { target: p.target - 1, ..p }
+    let (y, off_target) = (sign(p, [other.target; 3], x.m), signature_circuit(other)?)
+    assert off_target.eval_native(inputs_of(packed_words(y.sig), []), public_words(y))
+    assert off_target.verifying_key() != bp.verifying_key()
+    assert refuses(key, inputs_of(packed_words(y.sig), []), public_words(y))
+}
+
+/// Whether the circuit and both provers reject.
+priv fn refuses(key: BlueprintKey<transcript.poseidon2.Digest>, w: Inputs, public: [u64]) -> bool needs {
+    std.tasks.Tasks, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} {
+    let proof = try prove_indexed<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(key, w, public, [8; 32])
+    !key.program().eval_native(w, public) && rate4(key.program(), w, public) is .None && proof is .Err(_)
+}
+
+test "digit thresholds" {
+    let c = CircuitBuilder.new()
+    let digit = c.private_word64()
+    let table = reached(mut c, digit)
+    assert table.len() == 15
+    for bit in table {
+        let expected = c.public_word64()
+        c.assert_eq_word64(bit.word, expected)
+    }
+    let selections = 0u64
+    for op in c.ops { if op is .Select(_, _, _) { selections += 1 } }
+    assert selections == 11
+    let bp = c.compile()?
+    for digit in 0..16u64 {
+        let (w, public): (Inputs, Vec<u64>) = (inputs_of([digit], []), [])
+        for j in 0..15u64 { public.push(if digit <= j { std.u64.MAX } else { 0 }) }
+        assert bp.eval_native(w, public)
+        for j in 0..15u64 {
+            public[j] = ~public[j]
+            assert !bp.eval_native(w, public)
+            public[j] = ~public[j]
+        }
+    }
+}
+
+test "tiny signatures" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        check_signatures(LeanSphincsParams.TEST, [signed(LeanSphincsParams.TEST, 11), signed(LeanSphincsParams.TEST, 12)])?
+    }
+}
+
+@timeout(ms: 60000)
+test "standard signatures" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu,
+        leanvm_verifier.NonceFinder.Cpu,
+    } {
+        // The upstream vector and a synthetic signature under another key.
+        let p = LeanSphincsParams.STANDARD
+        let bp = signature_circuit(p)?
+        assert bp.permutations() == 2045 && bp.batch_size() == 4096 && bp.committed_n() == 20
+        check_signatures(p, [upstream_signature()?, signed(p, 11)])?
+    }
+}

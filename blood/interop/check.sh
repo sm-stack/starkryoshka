@@ -4,7 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 out=../target/blood-interop
-cargo build --release --offline -j 4 --manifest-path interop/rust/Cargo.toml --target-dir "$out"
+# Client proofs have fresh masks. This backend gives Rust the fixed bytes that Blood takes from a layer.
+RUSTFLAGS='--cfg getrandom_backend="custom"' \
+    cargo build --release --offline -j 4 --manifest-path interop/rust/Cargo.toml --target-dir "$out"
 # Without link-time optimization, calls between compilation shards are not inlined.
 blood build interop.main --lto thin -o "$out/interop"
 rust=$out/release/blood-interop
@@ -31,6 +33,10 @@ cmp "$out/rust.txt" interop/fixtures/vectors.txt
 echo "vectors: $(wc -l < "$out/rust.txt" | tr -d ' ') lines are the same"
 same prove 1
 cmp "$out/rust.txt" interop/fixtures/proofs.txt
+same client-proofs 1
+for side in rust blood; do
+    "$rust" digests < "$out/$side.txt" | cmp - interop/fixtures/client_proofs.txt
+done
 for seed in "${@:-2027}"; do
     same prove "$seed"
     cross "seed $seed" .
@@ -38,6 +44,9 @@ for seed in "${@:-2027}"; do
     same guest "$seed"
     echo "guest: $(wc -l < "$out/rust.txt" | tr -d ' ') lines are the same"
     cross "guest, seed $seed" '^leanvm\.(aggregate|guest_opening) '
+    # leanPCS, memberships, circuits and leanSPHINCS signatures, in every suite.
+    same client-proofs "$seed"
+    cross "client, seed $seed" .
 done
 # A value that the witness recorder tags must not be read outside it. Blood cannot catch a trap in a test.
 for kind in limb limbs bytes equal inverse; do

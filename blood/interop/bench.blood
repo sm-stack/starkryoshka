@@ -2,7 +2,7 @@
 namespace interop.bench
 
 /// Print the best of several timings in nanoseconds per operation.
-priv fn report(name: str, best: u64, ops: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn report(name: str, best: u64, ops: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let scaled = best * 1000 / ops
     let frac = "${scaled % 1000}"
     while frac.len() < 3 { frac = "0$frac" }

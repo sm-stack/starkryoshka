@@ -636,7 +636,8 @@ pub fn holds(kind: str, f: [Vec<u8>], guest: Guest) -> Option<bool> {
     }
 }
 
-priv fn scalars(bytes: [u8]) -> Option<Vec<leanvm_verifier.E>> {
+/// Little-endian field elements. None for a partial one.
+pub fn scalars(bytes: [u8]) -> Option<Vec<leanvm_verifier.E>> {
     if bytes.len() % 24 != 0 { return .None }
     let out: Vec<leanvm_verifier.E> = []
     for i in 0..bytes.len() / 24 {

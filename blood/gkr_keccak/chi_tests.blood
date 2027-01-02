@@ -1,0 +1,100 @@
+namespace gkr_keccak
+
+@derive(Copy)
+priv struct XorShift { state: u64 }
+
+pub fn XorShift.word(mut r: XorShift) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+
+pub fn XorShift.field(mut r: XorShift) -> [u64; 3] { [r.word(), r.word(), r.word()] }
+
+pub fn XorShift.point(mut r: XorShift, n: u64) -> Vec<[u64; 3]> {
+    let out: Vec<[u64; 3]> = []
+    for _ in 0..n { out.push(r.field()) }
+    out
+}
+
+test "square roots and inverses" { provide { leanvm_verifier.Trace.Off } { check_roots() } }
+
+priv fn check_roots() needs { leanvm_verifier.Trace, std.test.Asserts } {
+    let rng = XorShift { state: 0x9e37_79b9 }
+    let values = rng.point(20)
+    let inverted = inverses(values)
+    for i in 0..20u64 {
+        assert sqrt3(square3(values[i])) == values[i]
+        assert mul3(values[i], inverted[i]) == ONE3
+        let t = Subsets.new(values)
+        let word = rng.word() & 0xfffff
+        let sum = ZERO3
+        for b in 0..20u64 { if (word >> b) & 1 == 1 { sum = add3(sum, values[b]) } }
+        assert t.eval(word) == sum
+    }
+}
+
+/// One row per (lane row, instance, bit).
+priv fn dense_chi(states: [[u64; 25]], active: u64, eq: [[u64; 3]], weights: [[[u64; 3]; 25]]) -> Vec<[[u64; 3]; 10]> {
+    let out: Vec<[[u64; 3]; 10]> = []
+    for y in 0..5u64 {
+        for j in 0..states.len() {
+            for z in 0..64u64 {
+                let row = [ZERO3; 10]
+                for i in 0..5u64 {
+                    let l = 5 * y + i
+                    row[i] = [(states[j][l] >> z) & 1, 0, 0]
+                    if l < 4 || j < active { row[5 + i] = mul3(eq[j], weights[z][l]) }
+                }
+                out.push(row)
+            }
+        }
+    }
+    out
+}
+
+test "packed rounds match dense chi" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } { check_chi() }
+}
+
+priv fn check_chi() needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } {
+    let chi = Chi.new()
+    for case in [[2u64, 4], [3, 3], [6, 64], [6, 0], [7, 70], [8, 131], [8, 256], [8, 0], [9, 512]] {
+        let (log, active) = (case[0], case[1])
+        let rng = XorShift { state: 0x1234_5678_9abc_def1 }
+        let states: Vec<[u64; 25]> = []
+        for _ in 0..1u64 << log {
+            let s: [u64; 25] = [0; 25]
+            for l in 0..25u64 { s[l] = rng.word() }
+            states.push(s)
+        }
+        let batch = rng.point(log)
+        let weights: Vec<[[u64; 3]; 25]> = []
+        for _ in 0..64u64 {
+            let w = [ZERO3; 25]
+            for l in 0..25u64 { if active > 0 || l < 4 { w[l] = rng.field() } }
+            weights.push(w)
+        }
+        let rows = dense_chi(states, active, kernel(batch), weights)
+        let claim = ZERO3
+        for r in rows {
+            for i in 0..5u64 {
+                let v = add3(r[i], mul3(add3(ONE3, r[(i + 1) % 5]), r[(i + 2) % 5]))
+                claim = add3(claim, mul3(v, r[5 + i]))
+            }
+        }
+        chi.load(states, active, batch.clone(), weights.clone())
+        let point: Vec<leanvm_verifier.E> = []
+        for _ in 0..chi.rounds() {
+            let sums = chi.round(states, point, claim)
+            assert sums == lane_row_round(rows)
+            let r = rng.field()
+            let linear = add3(claim, add3(sums[1], sums[2]))
+            claim = add3(sums[0], mul3(r, add3(linear, mul3(r, add3(sums[1], mul3(r, sums[2]))))))
+            point.push(leanvm_verifier.E.from_limbs(r))
+            rows = fold_lane_rows(rows, r)
+        }
+        assert chi.finish(states, point) == rows
+    }
+}

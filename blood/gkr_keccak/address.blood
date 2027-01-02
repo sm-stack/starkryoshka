@@ -1,0 +1,282 @@
+/// The prover of the address sumcheck. Each product reads at most eight bits of a word. Equal windows of such a field
+/// stay equal under folding, so every distinct window is folded and multiplied once, with the sum of its equality
+/// weights.
+namespace gkr_keccak
+
+/// Up to this many names, pairs of them are matched through a direct table.
+const DIRECT: u64 = 512
+/// Windows per task.
+const WINDOW_RUN: u64 = 512
+
+/// Distinct pairs of names in order of first use. The table holds their positions plus one.
+priv struct Names { count: u64, direct: bool, table: Vec<u32>, pairs: Vec<[u32; 2]>, weights: Vec<[u64; 3]> }
+
+priv fn Names.new(count: u64) -> Names {
+    let direct = count <= DIRECT
+    Names { count, direct, table: Vec.filled(if direct { count * count } else { 4096 }, 0u32), pairs: [], weights: [] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Names.place(t: Names, a: u32, b: u32) -> u64 {
+    if t.direct { return a.to_u64() * t.count + b.to_u64() }
+    let hash = ((a.to_u64() << 32) | b.to_u64()) * 0x9e37_79b9_7f4a_7c15
+    let mask = t.table.len() - 1
+    let i = (hash ^ (hash >> 32)) & mask
+    while t.table[i] != 0 && t.pairs[t.table[i].to_u64() - 1] != [a, b] { i = (i + 1) & mask }
+    i
+}
+
+/// The name of a pair, whose weight grows.
+@inline(always)
+priv fn Names.add(mut t: Names, a: u32, b: u32, weight: [u64; 3]) -> u32 {
+    let at = t.place(a, b)
+    let id = t.table[at]
+    if id != 0 {
+        let j = id.to_u64() - 1
+        t.weights[j] = add3(t.weights[j], weight)
+        return id - 1
+    }
+    t.insert(at, a, b, weight)
+}
+
+priv fn Names.insert(mut t: Names, slot: u64, a: u32, b: u32, weight: [u64; 3]) -> u32 {
+    let at = slot
+    if !t.direct && 2 * t.pairs.len() >= t.table.len() {
+        t.table = Vec.filled(4 * t.table.len(), 0u32)
+        for i in 0..t.pairs.len() {
+            let free = t.place(t.pairs[i][0], t.pairs[i][1])
+            t.table[free] = (i + 1).to_u32()
+        }
+        at = t.place(a, b)
+    }
+    let id = t.pairs.len().to_u32()
+    t.pairs.push([a, b])
+    t.weights.push(weight)
+    t.table[at] = id + 1
+    id
+}
+
+/// One bit field of the address with its affine factors.
+priv struct Window {
+    factors: Vec<[[u64; 3]; 2]>
+    shift: u64
+    scale: [u64; 3]
+    /// The distinct window of each row. Before the first round this is the field itself. Empty once most are distinct.
+    ids: Vec<u32>
+    /// The factors' lines, folded so far, of every distinct window.
+    rows: Vec<[u64; 3]>
+    /// Distinct windows of twice the length, as pairs of ids, and their weights.
+    pairs: Vec<[u32; 2]>
+    weights: Vec<[u64; 3]>
+    first: bool
+    dense: bool
+}
+
+/// Name the windows of the next length and add up their weights.
+priv fn Window.pair(mut f: Window, words: [u64], high: [[u64; 3]]) {
+    let (k, ids) = (f.factors.len(), Vec.with_capacity<u32>(high.len()))
+    let names = Names.new(f.rows.len() / k)
+    if f.first {
+        let mask = (1u64 << k) - 1
+        for i in 0..high.len() {
+            let (a, b) = ((words[2 * i] >> f.shift) & mask, (words[2 * i + 1] >> f.shift) & mask)
+            ids.push(names.add(a.to_u32(), b.to_u32(), high[i]))
+        }
+        f.first = false
+    } else {
+        for i in 0..high.len() { ids.push(names.add(f.ids[2 * i], f.ids[2 * i + 1], high[i])) }
+    }
+    f.dense = 4 * names.pairs.len() > 3 * ids.len()
+    f.ids = move ids
+    f.pairs = move names.pairs
+    f.weights = move names.weights
+}
+
+/// Get ready for a round over rows with the weights `high`.
+priv fn Window.prepare(mut f: Window, words: [u64], high: [[u64; 3]]) {
+    if !f.dense {
+        f.pair(words, high)
+        return
+    }
+    if f.ids.len() == 0 { return }
+    // Lay the rows out in order once and drop the names.
+    let (k, rows) = (f.factors.len(), Vec.with_capacity<[u64; 3]>(f.ids.len() * f.factors.len()))
+    for id in f.ids { for j in 0..k { rows.push(f.rows[k * id.to_u64() + j]) } }
+    f.rows = move rows
+    f.ids = []
+    f.pairs = []
+    f.weights = []
+}
+
+/// The number of windows in a round.
+priv fn Window.count(f: Window) -> u64 { if f.pairs.len() > 0 { f.pairs.len() } else { f.rows.len() / f.factors.len() / 2 } }
+
+/// Where the two halves of window `i` are.
+@inline(always)
+priv fn Window.ends(f: Window, i: u64) -> (u64, u64) {
+    let k = f.factors.len()
+    if f.pairs.len() == 0 { return (2 * k * i, 2 * k * i + k) }
+    (k * f.pairs[i][0].to_u64(), k * f.pairs[i][1].to_u64())
+}
+
+/// The coefficients of a product of up to four lines, for two windows at once. Returns their number.
+@inline(always)
+priv fn expand(l: [Line], mut out: [prover_isa.Pair; 5]) -> u64 {
+    if l.len() == 1 {
+        out[0] = l[0].at
+        out[1] = l[0].slope
+        return 2
+    }
+    let low = product2(l[0], l[1])
+    if l.len() == 2 {
+        for i in 0..3u64 { out[i] = low[i] }
+    } else if l.len() == 3 {
+        let all = product3(low, l[2])
+        for i in 0..4u64 { out[i] = all[i] }
+    } else {
+        out = product4(low, product2(l[2], l[3]))
+    }
+    l.len() + 1
+}
+
+/// The weighted products of some windows.
+priv fn Window.sum(f: Window, high: [[u64; 3]], from: u64, to: u64) -> [[u64; 3]; 9] {
+    let (sums, none) = ([prover_isa.WidePair.zero(); 9], prover_isa.Pair.of(ZERO3, ZERO3))
+    let (k, weights) = (f.factors.len(), if f.pairs.len() > 0 { f.weights[..] } else { high })
+    let (lines, left, right) = ([Line { at: none, slope: none }; 8], [none; 5], [none; 5])
+    let split = (k + 1) / 2
+    for half in 0..(to - from + 1) / 2 {
+        let i = from + 2 * half
+        let ((a, b), last) = (f.ends(i), i + 1 == to)
+        let (c, d) = if last { (a, b) } else { f.ends(i + 1) }
+        for j in 0..k {
+            let at = prover_isa.Pair.of(f.rows[a + j], f.rows[c + j])
+            lines[j] = Line { at, slope: at.xor(prover_isa.Pair.of(f.rows[b + j], f.rows[d + j])) }
+        }
+        let e = prover_isa.Pair.of(weights[i], if last { ZERO3 } else { weights[i + 1] })
+        lines[0] = Line {
+            at: prover_isa.WidePair.product(lines[0].at, e).reduce(), slope: prover_isa.WidePair.product(lines[0].slope, e).reduce(),
+        }
+        let (m, n) = (expand(lines[..split], mut left), expand(lines[split..k], mut right))
+        add_product(mut sums, left[..m], right[..n])
+    }
+    let out = [ZERO3; 9]
+    for i in 0..9u64 { out[i] = mul3(sums[i].total().reduce(), f.scale) }
+    out
+}
+
+priv fn Window.fold(mut f: Window, r: [u64; 3]) {
+    let (k, count, coin) = (f.factors.len(), f.count(), prover_isa.Factor.new(r))
+    let rows: Vec<[u64; 3]> = Vec.filled(k * count, ZERO3)
+    for i in 0..count {
+        let (a, b) = f.ends(i)
+        prover_isa.fold_rows(f.rows[a..a + k], f.rows[b..b + k], coin, mut rows[k * i..k * (i + 1)])
+    }
+    f.rows = move rows
+}
+
+/// The state of the prover.
+priv struct AddressSum {
+    r: Vec<[u64; 3]>
+    round: u64
+    /// The equality weight of the variables that are folded.
+    prefix: [u64; 3]
+    /// The equality weights of the others but the next one.
+    high: Vec<[u64; 3]>
+    /// The scaled selectors and byte values.
+    linear: Vec<[u64; 3]>
+    fields: Vec<Window>
+}
+
+pub fn AddressSum.new(
+    f: Factors, words: [u64], move r: Vec<[u64; 3]>, scales: [[u64; 3]],
+) -> AddressSum needs { std.tasks.Tasks } {
+    let fields: Vec<Window> = []
+    for j in 0..WINDOWS {
+        let (start, end, group) = window(f.layout, j)
+        let (factors, rows): (Vec<[[u64; 3]; 2]>, Vec<[u64; 3]>) = ([], [])
+        for i in start..end { factors.push([f.affine[i][0].limbs(), f.affine[i][1].limbs()]) }
+        for x in 0..1u64 << factors.len() { for i in 0..factors.len() { rows.push(factors[i][(x >> i) & 1]) } }
+        fields.push(Window {
+            factors: move factors, shift: f.layout.bit(start), scale: scales[group], ids: [], rows: move rows, pairs: [],
+            weights: [], first: true, dense: false,
+        })
+    }
+    let high = kernel(r[1..])
+    AddressSum { r: move r, round: 0, prefix: ONE3, high: move high, linear: linear_terms(f, words, scales), fields: move fields }
+}
+
+/// Apply the linear selectors and the byte functional before folding.
+priv fn linear_terms(f: Factors, words: [u64], scales: [[u64; 3]]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let (l, flags, bytes) = (f.layout, [ZERO3; 12], [ZERO3; 256])
+    for i in 0..KINDS {
+        flags[i] = if l.factored() { add3(scales[13 + i / 4], scales[16 + i % 4]) } else { mul3(f.coeff[i].limbs(), scales[13 + selector(i)]) }
+    }
+    for x in 1..256u64 { bytes[x] = add3(bytes[x & (x - 1)], mul3(f.byte[x.trailing_zeros()].limbs(), scales[20])) }
+    let out: Vec<[u64; 3]> = Vec.filled(words.len(), ZERO3)
+    std.tasks.par_for_chunks_mut(mut out, INDEX_RUN) { k, mut out =>
+        for i in 0..out.len() {
+            let w = words[k * INDEX_RUN + i]
+            if w == 0 { continue }
+            let kind = (w >> l.kind).trailing_zeros()
+            if l.factored() { kind = 4 * kind + (w >> (l.kind + 3)).trailing_zeros() }
+            out[i] = add3(flags[kind], bytes[(w >> l.src) & 255])
+        }
+    }
+    out
+}
+
+/// A part of a field's windows.
+@derive(Copy)
+priv struct Job { field: u64, from: u64, to: u64 }
+
+/// The coefficients of the next round.
+pub fn AddressSum.round(mut t: AddressSum, words: [u64]) -> [[u64; 3]; 10] needs { std.tasks.Tasks } {
+    let high = t.high[..]
+    std.tasks.par_for_chunks_mut(mut t.fields, 1) { _, mut f => f[0].prepare(words, high) }
+    let jobs: Vec<Job> = []
+    for j in 0..t.fields.len() {
+        let (from, count) = (0u64, t.fields[j].count())
+        while from < count {
+            let to = std.num.min(from + WINDOW_RUN, count)
+            jobs.push(Job { field: j, from, to })
+            from = to
+        }
+    }
+    let (fields, jobs_, linear) = (t.fields[..], jobs[..], t.linear[..])
+    let parts: Vec<[[u64; 3]; 9]> = Vec.filled(jobs.len(), [ZERO3; 9])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut out =>
+        let job = jobs_[k]
+        out[0] = fields[job.field].sum(high, job.from, job.to)
+    }
+    let sums = [ZERO3; 9]
+    for k in 0..parts.len() { for i in 0..9u64 { sums[i] = add3(sums[i], parts[k][i]) } }
+    let ends: Vec<[[u64; 3]; 2]> = Vec.filled((high.len() + INDEX_RUN - 1) / INDEX_RUN, [ZERO3; 2])
+    std.tasks.par_for_chunks_mut(mut ends, 1) { k, mut out =>
+        let (from, to) = (k * INDEX_RUN, std.num.min((k + 1) * INDEX_RUN, high.len()))
+        let (even, both) = (prover_isa.Wide.default(), prover_isa.Wide.default())
+        for i in from..to {
+            even = even.xor(prover_isa.Wide.product(linear[2 * i], high[i]))
+            both = both.xor(prover_isa.Wide.product(add3(linear[2 * i], linear[2 * i + 1]), high[i]))
+        }
+        out[0] = [even.reduce(), both.reduce()]
+    }
+    for e in ends { for i in 0..2u64 { sums[i] = add3(sums[i], e[i]) } }
+    // Multiply by the equality factor of this variable, (1 + x) + X up to the prefix.
+    let (x, out) = (add3(t.r[t.round], ONE3), [ZERO3; 10])
+    for i in 0..9u64 {
+        let v = mul3(sums[i], t.prefix)
+        out[i] = add3(out[i], mul3(v, x))
+        out[i + 1] = add3(out[i + 1], v)
+    }
+    out
+}
+
+pub fn AddressSum.fold(mut t: AddressSum, c: [u64; 3]) needs { std.tasks.Tasks } {
+    t.prefix = mul3(t.prefix, add3(add3(t.r[t.round], ONE3), c))
+    t.linear = leanvm_verifier.fold(t.linear, c)
+    std.tasks.par_for_chunks_mut(mut t.fields, 1) { _, mut f => f[0].fold(c) }
+    t.round += 1
+    if t.round < t.r.len() { t.high = halve(t.high) }
+}

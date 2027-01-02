@@ -2,17 +2,18 @@
 namespace interop
 
 priv fn usage() needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
-    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | vectors | prove SEED | guest SEED | verify | trap KIND\n")?
+    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | client [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | digests | verify | trap KIND\n")?
     std.sys.Process.exit(2)
 }
 
-priv fn verify() needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails {
-    std.sys.IoError, std.Malformed, leanvm_verifier.VerifierError,
+priv fn verify() needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails {
+    std.sys.IoError, std.Malformed, leanvm_verifier.VerifierError, gkr_keccak.BuildError,
 } {
     let text = std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?
     // Only aggregate proofs need the guest's program.
     let guest = if text.contains("leanvm.aggregate") { interop.leanvm.Guest.load()? } else { interop.leanvm.Guest.none() }
-    match try interop.exchange.verify(text, guest) {
+    let circuits = if text.contains("gkr.") { interop.client.Circuits.load()? } else { interop.client.Circuits.none() }
+    match try interop.exchange.verify(text, guest, circuits) {
         .Ok(t) => std.sys.Stdio.write_out("verified ${t.records} records, rejected ${t.tampered} tampered copies\n")?
         .Err(e) => {
             std.sys.Stdio.write_err_bytes("$e\n")?
@@ -23,16 +24,21 @@ priv fn verify() needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails {
 
 pub fn main() fails {
     field.FieldError, transcript.TranscriptError, merkle.MerkleError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed,
-    std.Overflow,
+    std.Overflow, gkr_keccak.BuildError, gkr_keccak.ProverError,
 } {
     provide {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
     } {
         match (std.sys.Env.arg(0) ?? "", std.sys.Env.arg(1)) {
             ("bench", _) => interop.bench.run()?
+            ("client", _) => provide { leanvm_verifier.Trace.Off } { interop.client_bench.run()? }
             ("vectors", .None) => std.sys.Stdio.write_out(interop.vectors.all()?)?
             ("prove", .Some(seed)) => std.sys.Stdio.write_out(interop.exchange.prove(std.text.parse_u64(seed)?)?)?
             ("guest", .Some(seed)) => std.sys.Stdio.write_out(interop.leanvm.prove_guest(std.text.parse_u64(seed)?)?)?
+            ("client-proofs", .Some(seed)) => {
+                std.sys.Stdio.write_out(interop.client.prove(std.text.parse_u64(seed)?, interop.client.Circuits.load()?)?)?
+            }
+            ("digests", .None) => std.sys.Stdio.write_out(interop.client.digests(std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?))?
             ("trap", .Some(kind)) => interop.leanvm.read_tagged(kind)?
             ("verify", .None) => verify()?
             _ => usage()?

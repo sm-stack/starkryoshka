@@ -1,0 +1,444 @@
+/// The products between masks, and the sumcheck that binds the table and the masks to one evaluation of the
+/// commitment.
+namespace gkr_keccak
+
+/// The coefficients of a round of `s (a b + c)` over rows `[a, b, c, s]`.
+priv fn gate_round(rows: [[[u64; 3]; 4]]) -> [[u64; 3]; 3] {
+    let (c0, c2, c3) = (prover_isa.Wide.default(), prover_isa.Wide.default(), prover_isa.Wide.default())
+    for k in 0..rows.len() / 2 {
+        let (x, y) = (rows[2 * k], rows[2 * k + 1])
+        let (s, d) = (x[3], add3(x[3], y[3]))
+        // (s + d X) (low + (low + high + q) X + q X^2)
+        let (low, high) = (add3(mul3(x[0], x[1]), x[2]), add3(mul3(y[0], y[1]), y[2]))
+        let q = mul3(add3(x[0], y[0]), add3(x[1], y[1]))
+        c0 = c0.xor(prover_isa.Wide.product(s, low))
+        c2 = c2.xor(prover_isa.Wide.product(s, q)).xor(prover_isa.Wide.product(d, add3(add3(low, high), q)))
+        c3 = c3.xor(prover_isa.Wide.product(d, q))
+    }
+    [c0.reduce(), c2.reduce(), c3.reduce()]
+}
+
+/// Check that the third mask of every triple is the product of the others. A free row at index 255 blinds all three
+/// terminal projections. Its selector is zero throughout the Boolean constraint sum.
+pub fn Game.products<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, triples: [[u64; 3]],
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    if g.io.fits() { for t in triples { g.tables.masks[t[2]] = mul3(g.tables.masks[t[0]], g.tables.masks[t[1]]) } }
+    let (selector, proving) = (leanvm_verifier.eq_kernel(g.draw(PRODUCT_ROUNDS)[..]), g.tables.proving())
+    for k in triples.len()..selector.len() { selector[k] = zero() }
+    let rows: Vec<[[u64; 3]; 4]> = []
+    if proving {
+        rows = Vec.filled(256, [ZERO3; 4])
+        for k in 0..triples.len() {
+            for i in 0..3u64 { rows[k][i] = g.tables.masks[triples[k][i]] }
+            rows[k][3] = selector[k].limbs()
+        }
+        for i in 0..3u64 { rows[255][i] = g.tables.masks[DUMMY + i] }
+    }
+    let sc = g.begin(zero(), true)?
+    for _ in 0..PRODUCT_ROUNDS {
+        let r = g.round(mut sc, gate_round(rows))?
+        for k in 0..rows.len() / 2 {
+            for i in 0..4u64 { rows[k][i] = add3(rows[2 * k][i], mul3(r.limbs(), add3(rows[2 * k][i], rows[2 * k + 1][i]))) }
+        }
+        rows.truncate(rows.len() / 2)
+    }
+    g.end(sc)
+    let v = [zero(); 3]
+    if proving { for i in 0..3u64 { v[i] = leanvm_verifier.E.from_limbs(rows[0][i]) } }
+    g.send(mut v)?
+    let e = leanvm_verifier.eq_kernel(sc.point)
+    require(e[255].checked_nonzero(), .ZeroChallenge)?
+    if g.io.fits() {
+        let inverse = inverse3(e[255].limbs())
+        for i in 0..3u64 {
+            let change = mul3(add3(v[i].limbs(), rows[0][i]), inverse)
+            g.tables.masks[DUMMY + i] = add3(g.tables.masks[DUMMY + i], change)
+        }
+    }
+    g.ledger.finish(sc.claim.add(dot(selector, e).mul(v[0].mul(v[1]).add(v[2]))), [])
+    for i in 0..3u64 {
+        let form: Vec<Term> = [Term { at: DUMMY + i, weight: e[255] }]
+        for k in 0..triples.len() { form.push(Term { at: triples[k][i], weight: e[k] }) }
+        g.ledger.equations.push(Equation { form: move form, value: v[i] })
+    }
+}
+
+/// Elements per task below, a power of two.
+const RUN: u64 = 1024
+
+/// The weight of every word of the table in the ring-switched claim. The ring map is a sum of 64 Frobenius powers
+/// with fixed coefficients, hence linear over GF(2). Tabulate it on the bytes of `eq(p, x)`.
+priv fn ring_weights(p: [[u64; 3]], coins: [leanvm_verifier.E]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let (coefficients, g): (Vec<[u64; 3]>, Vec<[u64; 3]>) = ([], leanvm_verifier.limbs_of(coins[8..]))
+    for f in coins[..8] {
+        for b in 0..8u64 {
+            coefficients.push(mul3(f.limbs(), g[b]))
+            for _ in 0..8u64 { g[b] = square3(g[b]) }
+        }
+    }
+    let (images, factors): (Vec<[u64; 3]>, [[u64; 3]]) = (Vec.filled(192, ZERO3), coefficients[..])
+    std.tasks.par_for_chunks_mut(mut images, 24) { k, mut out =>
+        for i in 0..out.len() {
+            let (at, power, sum) = (24 * k + i, ZERO3, prover_isa.Wide.default())
+            power[at / 64] = 1u64 << (at % 64)
+            for c in factors {
+                sum = sum.xor(prover_isa.Wide.product(c, power))
+                power = square3(power)
+            }
+            out[i] = sum.reduce()
+        }
+    }
+    let maps = Vec.with_capacity<Subsets>(3)
+    for i in 0..3u64 { maps.push(Subsets.new(images[64 * i..64 * (i + 1)])) }
+    let (out, maps_) = (kernel(p), maps[..])
+    std.tasks.par_for_chunks_mut(mut out, RUN) { _, mut out =>
+        for i in 0..out.len() {
+            let v = out[i]
+            out[i] = maps_[0].at(v[0]).xor(maps_[1].at(v[1])).xor(maps_[2].at(v[2])).get()
+        }
+    }
+    out
+}
+
+/// The weights of the last sumcheck after every number of its rounds. The sumcheck folds the instance parity, which
+/// selects M or Z in a mask block, then the block selectors, then the position.
+priv struct Levels {
+    half: bool
+    selectors: u64
+    /// Weights of the table, block by block.
+    ring: Vec<[u64; 3]>
+    /// Weights of M, without the factor of the limb.
+    masks: Vec<[u64; 3]>
+    limbs: [[u64; 3]; 3]
+    /// One column per block left. Zeros at the end of a column are missing.
+    blocks: Vec<Vec<Vec<[u64; 3]>>>
+    rows: Vec<Vec<[u64; 3]>>
+}
+
+priv fn entry(v: [[u64; 3]], i: u64) -> [u64; 3] { if i < v.len() { v[i] } else { ZERO3 } }
+
+/// The weights that round `j` folds at position `i`.
+pub fn Levels.pair(w: Levels, j: u64, i: u64) -> [[u64; 3]; 2] {
+    let count = 1u64 << w.selectors
+    if j == 0 {
+        let (x, b) = (i >> w.selectors, block_index(w.half, i % count))
+        if b < 4 {
+            let at = b * w.ring.len() / (if w.half { 4 } else { 1 }) + 2 * x
+            return [w.ring[at], w.ring[at + 1]]
+        }
+        return [if b < 7 { mul3(w.limbs[b - 4], entry(w.masks, x)) } else { ZERO3 }, ZERO3]
+    }
+    if j <= w.selectors {
+        let level = w.blocks[j - 1][..]
+        let (x, b) = (i / (level.len() / 2), i % (level.len() / 2))
+        return [entry(level[2 * b], x), entry(level[2 * b + 1], x)]
+    }
+    let row = w.rows[j - 1 - w.selectors][..]
+    [row[2 * i], row[2 * i + 1]]
+}
+
+/// Part `k` of a column, empty past its end.
+priv fn run_of(v: [[u64; 3]], k: u64) -> [[u64; 3]] from { v } {
+    v[std.num.min(k * RUN, v.len())..std.num.min((k + 1) * RUN, v.len())]
+}
+
+/// A round that selects between neighbouring columns. Weights may end early, a whole number of runs down.
+priv fn column_round(
+    values: [Vec<[u64; 3]>], weights: [Vec<[u64; 3]>], size: u64,
+) -> [[u64; 3]; 3] needs { std.tasks.Tasks } {
+    let out: Vec<[[u64; 3]; 2]> = Vec.filled((size + RUN - 1) / RUN, [ZERO3; 2])
+    std.tasks.par_for_chunks_mut(mut out, 1) { k, mut out =>
+        let (even, both) = (prover_isa.Wide.default(), prover_isa.Wide.default())
+        for i in 0..values.len() / 2 {
+            let (a, b) = (run_of(values[2 * i], k), run_of(values[2 * i + 1], k))
+            let (c, d) = (run_of(weights[2 * i], k), run_of(weights[2 * i + 1], k))
+            if c.len() > 0 { even = even.xor(prover_isa.inner_product(a, c)) }
+            if c.len() > 0 && d.len() > 0 {
+                both = both.xor(prover_isa.joint_product(a, b, c, d))
+            } else if c.len() > 0 {
+                both = both.xor(prover_isa.inner_product(a, c))
+                if b.len() > 0 { both = both.xor(prover_isa.inner_product(b, c)) }
+            } else if d.len() > 0 {
+                both = both.xor(prover_isa.inner_product(a, d)).xor(prover_isa.inner_product(b, d))
+            }
+        }
+        out[0] = [even.reduce(), both.reduce()]
+    }
+    let (c0, c2) = (ZERO3, ZERO3)
+    for s in out {
+        c0 = add3(c0, s[0])
+        c2 = add3(c2, s[1])
+    }
+    [c0, c2, ZERO3]
+}
+
+/// Fold neighbouring columns.
+priv fn fold_columns(columns: [Vec<[u64; 3]>], r: [u64; 3]) -> Vec<Vec<[u64; 3]>> needs { std.tasks.Tasks } {
+    let folded: Vec<Vec<[u64; 3]>> = []
+    let (one_, other) = (prover_isa.Factor.new(r), prover_isa.Factor.new(add3(r, ONE3)))
+    for i in 0..columns.len() / 2 {
+        let (a, b) = (columns[2 * i][..], columns[2 * i + 1][..])
+        let out: Vec<[u64; 3]> = Vec.filled(std.num.max(a.len(), b.len()), ZERO3)
+        std.tasks.par_for_chunks_mut(mut out, RUN) { k, mut out =>
+            let (x, y) = (run_of(a, k), run_of(b, k))
+            if x.len() > 0 { prover_isa.add_scaled(x, other, mut out) }
+            if y.len() > 0 { prover_isa.add_scaled(y, one_, mut out) }
+        }
+        folded.push(move out)
+    }
+    folded
+}
+
+/// The values and weights of a prover's last sumcheck.
+priv struct Binding {
+    levels: Levels
+    size: u64
+    values: Vec<Vec<[u64; 3]>>
+    /// Rounds so far.
+    round: u64
+}
+
+/// `masks` are the weights of the M entries, all with the factor `beta`.
+priv fn Tables.binding(
+    t: Tables, p: [leanvm_verifier.E], coins: [leanvm_verifier.E], masks: [leanvm_verifier.E], beta: leanvm_verifier.E,
+) -> Binding needs { std.tasks.Tasks } {
+    let half = half_share(p.len())
+    let (selectors, size) = (if half { 3u64 } else { 2 }, 1u64 << (p.len() - (if half { 3 } else { 1 })))
+    let used = masks.len()
+    while used > 0 && is_zero(masks[used - 1].limbs()) { used -= 1 }
+    let m = leanvm_verifier.limbs_of(masks[..used])
+    let limb = [beta.limbs(), mul3(beta.limbs(), [0, 1, 0]), mul3(beta.limbs(), [0, 0, 1])]
+    let ring = ring_weights(leanvm_verifier.limbs_of(p), coins)
+    Binding {
+        levels: Levels { half, selectors, ring: move ring, masks: padded(move m, (used + RUN - 1) / RUN * RUN), limbs: limb, blocks: [], rows: [] }
+        size, values: [], round: 0,
+    }
+}
+
+/// The coefficients of the next round.
+priv fn Binding.coefficients(b: Binding, t: Tables) -> [[u64; 3]; 3] needs { std.tasks.Tasks } {
+    let w = b.levels
+    if b.round > w.selectors { return product_round(b.values[0], w.rows[b.round - 1 - w.selectors]) }
+    if b.round > 0 { return column_round(b.values, w.blocks[b.round - 1], b.size) }
+    let out: Vec<[[u64; 3]; 2]> = Vec.filled(t.packed.len() / (2 * RUN), [ZERO3; 2])
+    std.tasks.par_for_chunks_mut(mut out, 1) { k, mut out =>
+        let s = prover_isa.base_messages(t.packed[2 * RUN * k..2 * RUN * (k + 1)], w.ring[2 * RUN * k..2 * RUN * (k + 1)])
+        out[0] = [s[0].reduce(), s[1].reduce()]
+    }
+    let sums = [ZERO3; 2]
+    for s in out { for i in 0..2u64 { sums[i] = add3(sums[i], s[i]) } }
+    // Z has weight zero.
+    for l in 0..3u64 {
+        let (first, both) = (prover_isa.Wide.default(), prover_isa.Wide.default())
+        for x in 0..w.masks.len() {
+            let (a, z) = (t.masks[x][l], t.masks[x + b.size][l])
+            first = first.xor(prover_isa.Wide.scaled(w.masks[x], a))
+            both = both.xor(prover_isa.Wide.scaled(w.masks[x], a ^ z))
+        }
+        sums[0] = add3(sums[0], mul3(first.reduce(), w.limbs[l]))
+        sums[1] = add3(sums[1], mul3(both.reduce(), w.limbs[l]))
+    }
+    [sums[0], sums[1], ZERO3]
+}
+
+/// Take in the challenge of a round.
+priv fn Binding.fold(mut b: Binding, t: Tables, r: [u64; 3]) needs { std.tasks.Tasks } {
+    let (j, selectors, size) = (b.round, b.levels.selectors, b.size)
+    b.round += 1
+    if j > selectors {
+        b.levels.rows.push(leanvm_verifier.fold(b.levels.rows[j - 1 - selectors], r))
+        b.values = [leanvm_verifier.fold(b.values[0], r)]
+        return
+    }
+    if j > 0 {
+        b.values = fold_columns(b.values, r)
+        let next = fold_columns(b.levels.blocks[j - 1], r)
+        if j == selectors {
+            let row = next.pop() ?? []
+            b.levels.rows = [padded(move row, size)]
+        } else {
+            b.levels.blocks.push(move next)
+        }
+        return
+    }
+    let (values, weights): (Vec<Vec<[u64; 3]>>, Vec<Vec<[u64; 3]>>) = ([], [])
+    let (factor, rest) = (prover_isa.Factor.new(r), add3(r, ONE3))
+    for q in 0..1u64 << selectors {
+        let block = block_index(b.levels.half, q)
+        if block == 7 {
+            values.push([])
+            weights.push([])
+            continue
+        }
+        let out: Vec<[u64; 3]> = Vec.filled(size, ZERO3)
+        if block < 4 {
+            let words = t.packed[2 * size * block..2 * size * (block + 1)]
+            std.tasks.par_for_chunks_mut(mut out, RUN) { k, mut out =>
+                prover_isa.fold_words(words[2 * RUN * k..2 * RUN * k + 2 * out.len()], factor, mut out)
+            }
+            weights.push(leanvm_verifier.fold(b.levels.ring[2 * size * block..2 * size * (block + 1)], r))
+        } else {
+            let limb = block - 4
+            std.tasks.par_for_chunks_mut(mut out, RUN) { k, mut out =>
+                for i in 0..out.len() / 2 {
+                    let x = RUN * k + 2 * i
+                    let a = std.simd.u64x2.from_array([t.masks[x][limb], t.masks[x + 1][limb]])
+                    let z = std.simd.u64x2.from_array([t.masks[x + size][limb], t.masks[x + size + 1][limb]])
+                    let (u, v) = factor.scale(a ^ z).get()
+                    out[2 * i] = [u[0] ^ a.lane(0), u[1], u[2]]
+                    out[2 * i + 1] = [v[0] ^ a.lane(1), v[1], v[2]]
+                }
+            }
+            let (scale, column) = (mul3(b.levels.limbs[limb], rest), Vec.with_capacity<[u64; 3]>(b.levels.masks.len()))
+            for m in b.levels.masks { column.push(mul3(m, scale)) }
+            weights.push(move column)
+        }
+        values.push(move out)
+    }
+    b.values = move values
+    b.levels.blocks = [move weights]
+}
+
+/// One sumcheck for the ring-switched slices and, `beta` times, all equations of the masks. Then the claim on the
+/// commitment.
+pub fn Game.bind<C: Channel, S: leanvm_verifier.Duplex<R>, R: std.Copy>(
+    mut g: Game<C, S>, root: R, p: [leanvm_verifier.E], slices: [leanvm_verifier.E],
+) -> leanpcs.PcsClaim<R> needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let coins = [zero(); 16]
+    for i in 0..16u64 { coins[i] = g.sample() }
+    let ring = leanvm_verifier.ring_switch_challenges(p.to_vec(), slices, coins)
+    let half = half_share(p.len())
+    let (selectors, size) = (if half { 3u64 } else { 2 }, 1u64 << (p.len() - (if half { 3 } else { 1 })))
+    // Round the active prefix to whole 32-word equality-kernel chunks. The first cubic sumcheck has log_batch + 9
+    // rounds.
+    let active = if g.ledger.indexed { std.num.min(size, active_masks(g.ledger.first_rounds - 9)) } else { size }
+    let (m, v) = g.ledger.batch(g.sample(), active)
+    let beta = g.sample()
+    // The last constant mask coefficient of the first cubic sumcheck has weight rho (empty suffix, batching power
+    // one). It occurs nowhere else, so this coordinate certifies a nonzero vector.
+    let certain = beta.checked_nonzero() && m[FIRST_COEFF + 3 * (g.ledger.first_rounds - 1)].checked_nonzero()
+    require(certain, .ZeroChallenge)?
+    if !g.io.reads() { g.io.finalize(mut g.tables, leanvm_verifier.limbs_of(m), v.limbs()) }
+    // Empty for a verifier.
+    let prover: Vec<Binding> = []
+    if g.tables.proving() { prover.push(g.tables.binding(p, coins, m, beta)) }
+    g.ledger.finalizing = true
+    let sc = g.begin(ring.target.add(beta.mul(v)), false)?
+    for _ in 0..p.len() + (if half { 1 } else { 2 }) {
+        let c = if prover.len() > 0 { prover[0].coefficients(g.tables) } else { [ZERO3; 3] }
+        let r = g.round(mut sc, c)?
+        if prover.len() > 0 { prover[0].fold(g.tables, r.limbs()) }
+    }
+    g.end(sc)
+    let r = sc.point[..]
+    let last: Option<[u64; 3]> = .None
+    for b in prover {
+        let point = leanvm_verifier.limbs_of(r)
+        if g.io.fits() { g.io.fit_blinds(mut g.tables, b.levels, point) }
+        require(blind_rank(b.levels, point), .MaskRank)?
+        last = .Some(b.values[0][0])
+    }
+    let q = leanvm_verifier.eq_kernel(r[1..=selectors])
+    let point: Vec<leanvm_verifier.E> = [r[0]]
+    for x in r[1 + selectors..] { point.push(x) }
+    // Factor the mask equality kernel into two short vectors.
+    let low = leanvm_verifier.eq_kernel(r[1 + selectors..6 + selectors])
+    let split = if g.ledger.indexed { std.num.min(r.len(), 13 + selectors) } else { r.len() }
+    let (high, pad) = (leanvm_verifier.eq_kernel(r[6 + selectors..split]), one())
+    for x in r[split..] { pad = pad.mul(one().add(x)) }
+    let mask = zero()
+    for i in 0..std.num.min(high.len(), m.len() / low.len()) {
+        mask = mask.add(dot(m[i * low.len()..(i + 1) * low.len()], low).mul(high[i]))
+    }
+    mask = mask.mul(pad)
+    let y = leanvm_verifier.E.new(0, 1, 0)
+    let basis = [zero(), one(), y, y.mul(y)]
+    let a = zero()
+    if half {
+        let (w, places) = (zero(), [0u64, 3, 5, 6])
+        for i in 0..4u64 {
+            point.push(leanvm_verifier.E.new(i & 1, 0, 0))
+            point.push(leanvm_verifier.E.new(i >> 1, 0, 0))
+            w = w.add(q[places[i]].mul(ring.weight.at(point)?))
+            point.truncate(point.len() - 2)
+        }
+        let mix = dot(basis[1..], [q[1], q[2], q[4]])
+        a = w.add(beta.mul(one().add(r[0])).mul(mix).mul(mask))
+    } else {
+        // The pinned graph orders product inputs by creation time. Allocate the parity factor before evaluating the
+        // basis dot product.
+        let w = q[0].mul(ring.weight.at(point)?)
+        a = w.add(beta.mul(one().add(r[0])).mul(dot(basis, q)).mul(mask))
+    }
+    let .Some(inverse) = a.checked_inverse() else { fail .ZeroChallenge }
+    for x in r[1..=selectors] { point.push(x) }
+    let top = [one(), zero()][..].to_vec()
+    for x in point[point.len() - 5..] { top.push(x) }
+    point.truncate(point.len() - 5)
+    for x in top { point.push(x) }
+    let value = sc.claim.mul(inverse)
+    if !g.io.fits() && last is .Some(x) { require(value.limbs() == x, .TableSumcheckTerminal)? }
+    leanpcs.PcsClaim { root, point: move point, value }
+}
+
+/// Column `i` of the final sumcheck transcript as a K-linear function of Z. g(0) in the first round contains no Z. In
+/// the last round g(2) follows from g(0), the Boolean sum and the two nonzero terminal weights.
+priv fn blind_column(index: u64, levels: Levels, r: [[u64; 3]]) -> Vec<u64> {
+    let (column, scale, i): (Vec<u64>, [u64; 3], u64) = (Vec.filled(6 * (r.len() - 1), 0), ONE3, index)
+    let t: [u64; 3] = [2, 0, 0]
+    for j in 0..r.len() {
+        let odd = i & 1 == 1
+        i >>= 1
+        let pair = levels.pair(j, i)
+        let (a, b) = (pair[0], pair[1])
+        if j != 0 && !odd {
+            let v = mul3(scale, a)
+            for k in 0..3u64 { column[6 * j - 3 + k] = v[k] }
+        }
+        if j + 1 != r.len() {
+            let y = if odd { t } else { add3(ONE3, t) }
+            let v = mul3(mul3(scale, y), add3(a, mul3(t, add3(a, b))))
+            for k in 0..3u64 { column[6 * j + k] = v[k] }
+        }
+        scale = mul3(scale, if odd { r[j] } else { add3(ONE3, r[j]) })
+    }
+    column
+}
+
+/// Vectors over K in echelon form, by their first nonzero place.
+priv struct Echelon { rows: Vec<Vec<u64>>, rank: u64 }
+
+pub fn Echelon.new(places: u64) -> Echelon { Echelon { rows: Vec.filled(places, []), rank: 0 } }
+
+/// Add a vector. Returns the rank.
+pub fn Echelon.extend(mut e: Echelon, move v: Vec<u64>) -> u64 needs { leanvm_verifier.Trace } {
+    for i in 0..v.len() {
+        let c = v[i]
+        if c == 0 { continue }
+        if e.rows[i].len() > 0 {
+            prover_isa.add_multiple(e.rows[i][i..], c, mut v[i..])
+            continue
+        }
+        let row: Vec<u64> = Vec.filled(v.len(), 0)
+        prover_isa.add_multiple(v[i..], leanvm_verifier.K.new(c).inv().limb(), mut row[i..])
+        e.rows[i] = move row
+        e.rank += 1
+        break
+    }
+    e.rank
+}
+
+/// Whether Z hides the whole transcript of the last sumcheck.
+priv fn blind_rank(levels: Levels, r: [[u64; 3]]) -> bool needs { leanvm_verifier.Trace } {
+    for v in levels.pair(r.len() - 1, 0) { if is_zero(v) { return false } }
+    let (places, e) = (6 * (r.len() - 1), Echelon.new(6 * (r.len() - 1)))
+    let size = 1u64 << (r.len() - 1 - levels.selectors)
+    // Spread pivots across both halves and all three limbs.
+    for j in 0..768u64 {
+        let (x, limb) = (j * 997 % size, j % 3)
+        let block = if levels.half { 1u64 << limb } else { 1 + limb }
+        if e.extend(blind_column((((x << levels.selectors) + block) << 1) + 1, levels, r)) == places { return true }
+    }
+    false
+}

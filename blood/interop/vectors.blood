@@ -118,8 +118,11 @@ pub fn flatten_lanes(digests: [transcript.poseidon2.Digest]) -> Vec<u8> {
 priv fn elements<T: field.Element>(mut out: str, name: str, values: [T]) { hashed(mut out, name, encode(values)) }
 
 /// All vectors.
-pub fn all() -> str needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder, leanvm_verifier.NonceFinder } fails {
-    field.FieldError, transcript.TranscriptError, merkle.MerkleError, leanvm_verifier.VerifierError,
+pub fn all() -> str needs {
+    std.tasks.Tasks, std.sys.Fs, transcript.Grinder, leanvm_verifier.NonceFinder, leanvm_verifier.Accelerator,
+} fails {
+    field.FieldError, transcript.TranscriptError, merkle.MerkleError, leanvm_verifier.VerifierError, gkr_keccak.BuildError,
+    std.sys.IoError, std.Malformed,
 } {
     let out = ""
     statement_vectors(mut out)
@@ -129,6 +132,7 @@ pub fn all() -> str needs { std.tasks.Tasks, std.sys.Fs, transcript.Grinder, lea
     transcript_vectors(mut out)?
     merkle_vectors(mut out)?
     interop.leanvm.vectors(mut out)?
+    interop.client.vectors(mut out, interop.client.Circuits.load()?)?
     out
 }
 

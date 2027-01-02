@@ -1,0 +1,53 @@
+/// Single and paired binary WHIR commitments. SHAKE follows leanEthereum/leanPCS 67e63be3, MIT OR Apache-2.0.
+/// Poseidon2 uses a distinct claim transcript. One opening reveals linear functions of the table. Masking belongs
+/// to the application.
+///
+/// Claim elements are big-endian. Proof scalars and leaf words remain little-endian.
+namespace leanpcs
+
+pub const VERSION: u8 = 1
+pub const MIN_VARIABLES: u64 = 16
+pub const MAX_VARIABLES: u64 = 32
+
+/// The three words of `x`, highest first and big-endian.
+pub fn element_bytes(x: leanvm_verifier.E) -> [u8; 24] {
+    let (out, limbs): ([u8; 24], [u64; 3]) = ([0; 24], x.limbs())
+    for i in 0..3u64 { std.bytes.store_u64_be_slice(mut out, 8 * i, limbs[2 - i]) }
+    out
+}
+
+/// The inverse of [[element_bytes]].
+pub fn element_of_bytes(bytes: [u8]) -> leanvm_verifier.E requires bytes.len() == 24 {
+    leanvm_verifier.E.new(
+        std.bytes.load_u64_be(bytes, 16), std.bytes.load_u64_be(bytes, 8), std.bytes.load_u64_be(bytes, 0))
+}
+
+/// The multilinear table below `root` has `value` at `point`.
+@derive(Eq, Show)
+pub struct PcsClaim<R> { pub root: R, pub point: Vec<leanvm_verifier.E>, pub value: leanvm_verifier.E }
+
+/// The number of variables.
+pub fn PcsClaim.n<R>(c: PcsClaim<R>) -> u64 { c.point.len() }
+
+/// The wire image: version, size, root, point, value. Fails on a size outside the PCS window.
+pub fn PcsClaim.encode<S: leanvm_verifier.Duplex<R>, R>(c: PcsClaim<R>) -> Vec<u8> fails { leanvm_verifier.VerifierError } {
+    if c.n() < MIN_VARIABLES || c.n() > MAX_VARIABLES { fail .CommittedSize }
+    let data: Vec<u8> = [VERSION, c.n().to_u8()]
+    data.push_bytes(leanvm_verifier.Duplex.encode<S>(c.root))
+    for x in c.point { data.push_bytes(element_bytes(x)) }
+    data.push_bytes(element_bytes(c.value))
+    data
+}
+
+/// Fails on another version, size or length, and on a root that is not canonical.
+pub fn PcsClaim.decode<S: leanvm_verifier.Duplex<R>, R>(bytes: [u8]) -> PcsClaim<R> fails { leanvm_verifier.VerifierError } {
+    if bytes.len() < 2 { fail .LengthMismatch }
+    let n = bytes[1].to_u64()
+    if bytes[0] != VERSION || n < MIN_VARIABLES || n > MAX_VARIABLES { fail .CommittedSize }
+    let start = 2 + leanvm_verifier.Duplex.root_bytes<S>()
+    if bytes.len() != start + 24 * (n + 1) { fail .LengthMismatch }
+    let .Some(root) = leanvm_verifier.Duplex.decode<S>(bytes[2..start]) else { fail .DigestEncoding }
+    let elements: Vec<leanvm_verifier.E> = []
+    for i in 0..n { elements.push(element_of_bytes(bytes[start + 24 * i..start + 24 * (i + 1)])) }
+    PcsClaim { root: move root, point: move elements, value: element_of_bytes(bytes[start + 24 * n..]) }
+}

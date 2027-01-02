@@ -1,0 +1,278 @@
+/// The packed provers against definitions: field kernels, ring weights, and sumchecks with one dense row per position.
+namespace gkr_keccak
+
+test "products match the scalar field" {
+    provide { leanvm_verifier.Trace.Off } {
+        let rng = XorShift { state: 13 }
+        for _ in 0..256u64 {
+            let (a, b) = (rng.field(), rng.field())
+            let (x, y) = (leanvm_verifier.E.from_limbs(a), leanvm_verifier.E.from_limbs(b))
+            assert add3(a, b) == x.add(y).limbs()
+            assert mul3(a, b) == x.mul(y).limbs()
+            assert square3(a) == x.mul(x).limbs()
+            for k in [0u64, 1, 2, 3, std.u64.MAX, b[0]] {
+                let expected = x.mul(leanvm_verifier.E.new(k, 0, 0)).limbs()
+                assert prover_isa.Wide.scaled(a, k).reduce() == expected
+                let (u, v) = prover_isa.Factor.new(a).scale(std.simd.u64x2.from_array([k, k ^ 1])).get()
+                assert u == expected
+                assert v == add3(expected, a)
+            }
+        }
+    }
+}
+
+test "ring weights match the Frobenius sum" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } {
+        let rng = XorShift { state: 23 }
+        for n in [3u64, 14] {
+            let (point, coins) = (rng.point(n), rng.elements(16))
+            let eq = kernel(point)
+            assert leanvm_verifier.lifted(eq) == leanvm_verifier.eq_kernel(leanvm_verifier.lifted(point))
+            let (weights, step, x) = (ring_weights(point, coins), if n == 3 { 1u64 } else { 1021u64 }, 0u64)
+            while x < 1u64 << n {
+                let (power, sum, g) = (eq[x], ZERO3, leanvm_verifier.limbs_of(coins[8..]))
+                for f in coins[..8] {
+                    for i in 0..8u64 {
+                        sum = add3(sum, mul3(mul3(f.limbs(), g[i]), power))
+                        power = square3(power)
+                        for _ in 0..8u64 { g[i] = square3(g[i]) }
+                    }
+                }
+                assert weights[x] == sum
+                x += step
+            }
+            let words: Vec<u64> = []
+            for i in 0..1u64 << n { words.push(i * i * 0x9e37_79b9) }
+            let bits = bit_sums(words, eq)
+            for b in 0..64u64 {
+                let sum = ZERO3
+                for i in 0..words.len() { if (words[i] >> b) & 1 == 1 { sum = add3(sum, eq[i]) } }
+                assert bits[b] == sum
+            }
+        }
+    }
+}
+
+/// Random equations over eight slots of every kind: linear terms, bitness, shifted bits and products.
+priv fn random_wires(mut rng: XorShift) -> Wires {
+    let w = Wires.new(8)
+    for j in 0..8u64 {
+        w.slots[j] = rng.field()
+        for l in 0..32u64 { if (l + j) % 5 != 0 { w.add(j, l, rng.field()) } }
+        let shapes = [[8 * j, 0, 0], [8 * j, 56 - 8 * j, 8], [0, 64, 64], [j, 5, 1]]
+        for i in 0..4u64 { w.patch(j, 7 * i + j, shapes[i], rng.field()) }
+    }
+    for l in 0..32u64 { w.lanes[l] = rng.field() }
+    w.pairs = [[1, 2], [4, 4], [30, 7]]
+    for p in 0..3u64 { for j in 0..8u64 { if (p + j) % 3 != 0 { w.gates.push(Gate { slot: j, pair: p, weight: rng.field() }) } } }
+    w
+}
+
+/// The cells of a row, then the weights of the cells, of their squares and of the pairs.
+priv fn dense_wires(w: Wires, z: [[u64; 3]], words: [u64]) -> Vec<Vec<[u64; 3]>> {
+    let rows: Vec<Vec<[u64; 3]>> = []
+    for j in 0..8u64 {
+        for b in 0..64u64 {
+            let (row, scale) = (Vec.filled(96 + w.pairs.len(), ZERO3), mul3(z[b], w.slots[j]))
+            for l in 0..32u64 {
+                row[l][0] = (words[64 * l + j] >> b) & 1
+                row[64 + l] = mul3(scale, w.lanes[l])
+                row[32 + l] = add3(row[64 + l], mul3(z[b], w.linear[8 * l + j]))
+            }
+            for p in w.patches {
+                let s = w.shapes[p.shape]
+                if p.slot != j || b < s[0] || b >= s[0] + std.num.max(s[2], 1) { continue }
+                let weight = if s[2] == 0 { p.weight } else { mul3(p.weight, z[s[1] + b - s[0]]) }
+                row[32 + p.lane] = add3(row[32 + p.lane], weight)
+            }
+            for g in w.gates { if g.slot == j { row[96 + g.pair] = add3(row[96 + g.pair], mul3(g.weight, z[b])) } }
+            rows.push(move row)
+        }
+    }
+    rows
+}
+
+/// The value of a row.
+priv fn dense_value(row: [[u64; 3]], pairs: [[u64; 2]]) -> [u64; 3] {
+    let sum = ZERO3
+    for l in 0..32u64 { sum = add3(sum, add3(mul3(row[l], row[32 + l]), mul3(square3(row[l]), row[64 + l]))) }
+    for p in 0..pairs.len() { sum = add3(sum, mul3(row[96 + p], mul3(row[pairs[p][0]], row[pairs[p][1]]))) }
+    sum
+}
+
+/// Two rows at a point of the line through them.
+priv fn between(a: [[u64; 3]], b: [[u64; 3]], x: [u64; 3]) -> Vec<[u64; 3]> {
+    let out = Vec.with_capacity<[u64; 3]>(a.len())
+    for i in 0..a.len() { out.push(add3(a[i], mul3(x, add3(a[i], b[i])))) }
+    out
+}
+
+/// The coefficients of the polynomial with these values at 0, 1, 2 and so on.
+priv fn interpolate(values: [[u64; 3]]) -> Vec<[u64; 3]> needs { leanvm_verifier.Trace } {
+    let out = Vec.filled(values.len(), ZERO3)
+    for i in 0..values.len() {
+        let (poly, denominator) = (Vec.filled(values.len(), ZERO3), ONE3)
+        poly[0] = values[i]
+        for j in 0..values.len() {
+            if j == i { continue }
+            denominator = mul3(denominator, [i ^ j, 0, 0])
+            for down in 1..values.len() {
+                let k = values.len() - down
+                poly[k] = add3(mul3(poly[k], [j, 0, 0]), poly[k - 1])
+            }
+            poly[0] = mul3(poly[0], [j, 0, 0])
+        }
+        let inverse = inverse3(denominator)
+        for k in 0..values.len() { out[k] = add3(out[k], mul3(poly[k], inverse)) }
+    }
+    out
+}
+
+test "contracted rounds match dense wiring" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } { check_wiring()? }
+}
+
+priv fn check_wiring() needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } fails { Missing } {
+    let rng = XorShift { state: 0x2545_f491_4f6c_dd1d }
+    let (z, packed) = (rng.point(128), Vec.with_capacity<u64>(64 * 64))
+    for _ in 0..64 * 64u64 { packed.push(rng.word()) }
+    let .Some(batch) = KeccakBatch.trace(Vec.filled(8, [0u64; 25])) else { fail Missing.Value }
+    let tables = Tables { masks: [], packed: move packed, batch: move batch }
+    let again = rng
+    let (wires, same) = (random_wires(mut rng), random_wires(mut again))
+    let (rows, pairs) = (dense_wires(wires, z, tables.packed), wires.pairs.clone())
+    let (wiring, point) = (Wiring.new(tables, move wires, z.clone()), Vec.with_capacity<leanvm_verifier.E>(9))
+    for _ in 0..9u64 {
+        let values: Vec<[u64; 3]> = []
+        for x in 0..4u64 {
+            let sum = ZERO3
+            for k in 0..rows.len() / 2 { sum = add3(sum, dense_value(between(rows[2 * k], rows[2 * k + 1], [x, 0, 0]), pairs)) }
+            values.push(sum)
+        }
+        let c = interpolate(values)
+        assert wiring.round(tables, point) == [c[0], c[2], c[3]]
+        let (r, next): ([u64; 3], Vec<Vec<[u64; 3]>>) = (rng.field(), [])
+        for k in 0..rows.len() / 2 { next.push(between(rows[2 * k], rows[2 * k + 1], r)) }
+        rows = move next
+        point.push(leanvm_verifier.E.from_limbs(r))
+    }
+    let last = wiring.finish(point).row()
+    assert last == leanvm_verifier.lifted(rows[0][32..])
+    assert last == same.at(z, point).row()
+    assert wiring.cells[..] == rows[0][..32]
+}
+
+/// Words with one valid kind over random address fields, with aligned zero blocks, scattered zeros, repeated halves and a
+/// zero tail.
+priv fn index_words(l: Layout, n: u64, mut rng: XorShift) -> Vec<u64> {
+    let (len, out) = (1u64 << n, Vec.with_capacity<u64>(1u64 << n))
+    for i in 0..len {
+        if i >= 3 * len / 4 || (i >= 64 && i < 128) || i % 7 == 3 {
+            out.push(0)
+            continue
+        }
+        let r = if i >= 512 && i < 576 { 0x5bd1_e995 * (i % 4 + 1) } else { rng.word() }
+        let kind = r % 12
+        let flags = if l.factored() { (1u64 << (kind / 4)) | (1u64 << (3 + kind % 4)) } else { 1u64 << kind }
+        out.push((r.rotate_left(17) & ((1u64 << l.kind) - 1)) | (flags << l.kind))
+    }
+    out
+}
+
+priv fn random_factors(mut rng: XorShift, log_batch: u64) -> Factors needs { leanvm_verifier.Trace } {
+    let coeff = [zero(); 12]
+    for i in 0..12u64 { coeff[i] = leanvm_verifier.E.from_limbs(rng.field()) }
+    let ends = rng.elements(2)
+    let (slot, batch) = (rng.elements(log_batch), rng.elements(log_batch))
+    let (lanes, src, dst) = (rng.elements(5), rng.elements(6), rng.elements(6))
+    Factors.new(ends[0], ends[1], slot, batch, lanes, src, dst, coeff)
+}
+
+/// The columns of a word, from the verifier's terminal and not from the packed tables.
+priv fn dense_row(f: Factors, word: u64, eq: leanvm_verifier.E) -> [leanvm_verifier.E; 87] needs { leanvm_verifier.Trace } {
+    let bits = [zero(); 64]
+    for i in 0..64u64 { bits[i] = leanvm_verifier.E.new((word >> i) & 1, 0, 0) }
+    f.terminal(bits, eq)
+}
+
+/// Evaluate the gate at every point of every round. Returns the coefficients of all rounds and the last row.
+priv fn dense_rounds(
+    move table: Vec<Vec<[u64; 3]>>, degree: u64, point: [[u64; 3]], gate: [leanvm_verifier.E] -> leanvm_verifier.E,
+) -> (Vec<Vec<[u64; 3]>>, Vec<[u64; 3]>) needs { leanvm_verifier.Trace } {
+    let (out, rows): (Vec<Vec<[u64; 3]>>, Vec<Vec<[u64; 3]>>) = ([], move table)
+    for r in point {
+        let values: Vec<[u64; 3]> = []
+        for x in 0..=degree {
+            let sum = ZERO3
+            for k in 0..rows.len() / 2 {
+                sum = add3(sum, gate(leanvm_verifier.lifted(between(rows[2 * k], rows[2 * k + 1], [x, 0, 0]))).limbs())
+            }
+            values.push(sum)
+        }
+        out.push(interpolate(values))
+        let next: Vec<Vec<[u64; 3]>> = []
+        for k in 0..rows.len() / 2 { next.push(between(rows[2 * k], rows[2 * k + 1], r)) }
+        rows = move next
+    }
+    (move out, rows[0].clone())
+}
+
+/// All coefficients but the linear one, which is not sent.
+priv fn same_round(sums: [[u64; 3]], expected: [[u64; 3]]) -> bool {
+    for i in 0..sums.len() {
+        if i != 1 && sums[i] != (if i < expected.len() { expected[i] } else { ZERO3 }) { return false }
+    }
+    true
+}
+
+test "streamed rounds match a dense prover" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } {
+        check_gate(10, 11)
+        check_gate(13, 12)
+    }
+}
+
+priv fn check_gate(log_batch: u64, degree: u64) needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } {
+    let (n, rng) = (11u64, XorShift { state: 0x9e37_79b9_7f4a_7c15 ^ log_batch })
+    let f = random_factors(mut rng, log_batch)
+    assert f.layout.factored() == (log_batch > STANDARD_LOG_BATCH)
+    let (words, point, table): (Vec<u64>, Vec<[u64; 3]>, Vec<Vec<[u64; 3]>>) = (index_words(f.layout, n, mut rng), rng.point(n), [])
+    for w in words { table.push(leanvm_verifier.limbs_of(f.products(dense_row(f, w, one())))) }
+    let (rounds, last) = dense_rounds(move table, degree, point) { v => f.incidence(v) }
+    for streamed in 1..=4u64 {
+        let gate = GateSum.new(f)
+        gate.limit = words.len() >> streamed
+        for i in 0..n {
+            assert (gate.rows.len() == 0) == (i < streamed)
+            assert same_round(gate.round(words), rounds[i])
+            gate.fold(words, point[i])
+        }
+        assert gate.rows[0][..GROUPS] == last[..]
+    }
+}
+
+test "folded windows match a dense prover" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } {
+        check_address(10, 8)
+        check_address(13, 9)
+    }
+}
+
+priv fn check_address(log_batch: u64, degree: u64) needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } {
+    let (n, rng) = (11u64, XorShift { state: 0xd1b5_4a32_d192_ed03 ^ log_batch })
+    let f = random_factors(mut rng, log_batch)
+    let words = index_words(f.layout, n, mut rng)
+    let (r, scales, point) = (rng.point(n), rng.elements(GROUPS), rng.point(n))
+    let (eq, table): (Vec<[u64; 3]>, Vec<Vec<[u64; 3]>>) = (kernel(r), [])
+    for i in 0..words.len() { table.push(leanvm_verifier.limbs_of(dense_row(f, words[i], leanvm_verifier.E.from_limbs(eq[i])))) }
+    let (rounds, _) = dense_rounds(move table, degree, point) { v =>
+        let row = [zero(); 87]
+        for i in 0..87u64 { row[i] = v[i] }
+        f.combine(row, scales)
+    }
+    let address = AddressSum.new(f, words, r.clone(), leanvm_verifier.limbs_of(scales))
+    for i in 0..n {
+        assert same_round(address.round(words), rounds[i])
+        address.fold(point[i])
+    }
+}

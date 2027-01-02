@@ -1,0 +1,51 @@
+/// Verify a standard leanSPHINCS signature and membership of the signing key. The key, message and tree root are public.
+/// The circuit is the same for every signature, so one verifying key serves all signers.
+namespace sdk_examples.pq_signature_verify
+
+/// Fails if any step does.
+pub fn run() needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random, std.sys.Fs,
+} fails { gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed } {
+    let (public, signature) = sdk.common.sample_signature()?
+    let root = sdk.common.keccak(public[..5])
+    let c = gkr_keccak.CircuitBuilder.new()
+    let key = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let message = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let wires: Vec<gkr_keccak.Word64> = []
+    for _ in 0..signature.len() { wires.push(c.private_word64()) }
+    gkr_keccak.verify_lean_sphincs(mut c, gkr_keccak.LeanSphincsParams.STANDARD, key, message, wires)
+
+    let leaf = c.keccak256(key)
+    let private = gkr_keccak.Inputs { words: move signature, bits: Vec.filled(32, false) }
+    let (siblings, path): (Vec<[gkr_keccak.Word64; 4]>, Vec<gkr_keccak.Bit>) = ([], [])
+    for i in 0..32u64 {
+        let sibling = [i + 1; 4]
+        private.words.append_copy(sibling[..].to_vec())
+        root = sdk.common.keccak(sdk.common.joined([root[..], sibling[..]]))
+        siblings.push(c.private_digest())
+    }
+    for _ in 0..32u64 { path.push(c.private_bit()) }
+    let computed = c.merkle_root(.Keccak256, leaf, siblings, path)
+    let expected = c.public_digest()
+    c.assert_eq_digest(computed, expected)
+    for x in root { public.push(x) }
+    let circuit = c.compile()?
+
+    // Direct verification has the full circuit.
+    let proof = sdk.Poseidon2Goldilocks.prove(circuit, private, public)?
+    sdk.Poseidon2Goldilocks.verify(circuit, public, proof)?
+
+    // Preprocess once per circuit. A verifier retains the independently pinned key.
+    let proving = sdk.Poseidon2Goldilocks.preprocess(move circuit)?
+    let indexed = sdk.Poseidon2Goldilocks.prove_succinct(proving, private, public)?
+    sdk.Poseidon2Goldilocks.verify_succinct(proving.vk(), public, indexed)?
+}
+
+pub fn main() fails {
+    gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        run()?
+        std.sys.Stdio.write_out("Verified signature and signing-key inclusion in direct and indexed modes\n")?
+    }
+}

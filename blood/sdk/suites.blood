@@ -1,0 +1,231 @@
+/// Native Keccak circuits. Use synthetic inputs while the masking model is experimental.
+///
+/// Build a [[gkr_keccak.CircuitBuilder]], then compile it into an immutable [[gkr_keccak.Blueprint]]. Connect results to
+/// public words explicitly. The verifier must independently trust the circuit, the statement and the chosen suite.
+///
+///     let c = gkr_keccak.CircuitBuilder.new()
+///     let (value, limit) = (c.private_word64(), c.public_word64())
+///     c.assert_le64(value, limit)
+///     let circuit = c.compile()?
+///     let proof = sdk.Poseidon2Goldilocks.prove(circuit, gkr_keccak.Inputs { words: [7], bits: [] }, [10])?
+///     sdk.Poseidon2Goldilocks.verify(circuit, [10], proof)?
+///
+/// For indexed proofs, preprocess the same circuit once with the chosen suite. Keep the resulting proving key and pin its
+/// [[gkr_keccak.BlueprintVk]] independently. Reuse only public wiring. Each proof needs fresh masking randomness. Both
+/// Poseidon2 profiles support indexed RVM verification. Choose [[Poseidon2Rate4]] for faster proving or
+/// [[Poseidon2Goldilocks]] (rate 1/16) for the smallest proofs. [[Shake256_320]] targets native EIP-8288 verification.
+///
+/// The encodings of keys and proofs are versioned, for storage or a remote wrap server. Decoding a key checks its
+/// commitment against its other fields but does not make it trusted.
+///
+/// A program wrapped with the Keccak-256 public hash exposes [[gkr_keccak.blueprint_keccak_hash]] of its public words as
+/// the `publicValuesHash` that contracts recompute.
+///
+/// Use `merkle_root` of the builder for inclusion. For incremental trees, authenticate `merkle_frontier_root_bound`
+/// before calling `merkle_frontier_append` or `merkle_frontier_close`. `merkle_frontier_root` requires independent count
+/// authentication.
+///
+/// The language has no re-exports, so circuits keep their names in `gkr_keccak`. This package fixes the sponge and the
+/// root of each suite, which the functions there take as type arguments.
+namespace sdk
+
+/// Poseidon2 over Goldilocks at rate 1/16.
+@derive(Copy)
+pub struct Poseidon2Goldilocks {}
+
+/// Prove a circuit with fresh masks.
+pub fn Poseidon2Goldilocks.prove(
+    circuit: gkr_keccak.Blueprint, inputs: gkr_keccak.Inputs, public: [u64],
+) -> gkr_keccak.Proof<transcript.poseidon2.Digest> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.ProverError } {
+    circuit.prove<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(inputs, public)?
+}
+
+/// Check a proof against the full circuit.
+pub fn Poseidon2Goldilocks.verify(
+    circuit: gkr_keccak.Blueprint, public: [u64], proof: gkr_keccak.Proof<transcript.poseidon2.Digest>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    circuit.verify<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, proof)?
+}
+
+/// Commit to the wiring of a circuit, once. The key keeps the circuit.
+pub fn Poseidon2Goldilocks.preprocess(
+    move circuit: gkr_keccak.Blueprint,
+) -> gkr_keccak.BlueprintKey<transcript.poseidon2.Digest> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator,
+} fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.Blueprint.preprocess<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move circuit)?
+}
+
+/// Prove with fresh masks for a verifier that only has the key.
+pub fn Poseidon2Goldilocks.prove_succinct(
+    key: gkr_keccak.BlueprintKey<transcript.poseidon2.Digest>, inputs: gkr_keccak.Inputs, public: [u64],
+) -> gkr_keccak.SuccinctProof<transcript.poseidon2.Digest> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.ProverError } {
+    key.prove_succinct<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(inputs, public)?
+}
+
+/// Check an indexed proof against a pinned key.
+pub fn Poseidon2Goldilocks.verify_succinct(
+    vk: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>, public: [u64], proof: gkr_keccak.SuccinctProof<transcript.poseidon2.Digest>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    vk.verify_succinct<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, proof)?
+}
+
+pub fn Poseidon2Goldilocks.encode_key(vk: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>) -> Vec<u8> {
+    vk.to_bytes<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()
+}
+
+/// Fails on another suite, version or length, and on unsupported shapes.
+pub fn Poseidon2Goldilocks.decode_key(
+    bytes: [u8],
+) -> gkr_keccak.BlueprintVk<transcript.poseidon2.Digest> fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.BlueprintVk.from_bytes<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bytes)?
+}
+
+pub fn Poseidon2Goldilocks.encode_proof(proof: gkr_keccak.SuccinctProof<transcript.poseidon2.Digest>) -> Vec<u8> {
+    proof.to_bytes<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()
+}
+
+/// Fails on another suite, version or length.
+pub fn Poseidon2Goldilocks.decode_proof(
+    bytes: [u8],
+) -> gkr_keccak.SuccinctProof<transcript.poseidon2.Digest> fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.SuccinctProof.from_bytes<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bytes)?
+}
+
+/// Poseidon2 over Goldilocks at rate 1/4.
+@derive(Copy)
+pub struct Poseidon2Rate4 {}
+
+/// Prove a circuit with fresh masks.
+pub fn Poseidon2Rate4.prove(
+    circuit: gkr_keccak.Blueprint, inputs: gkr_keccak.Inputs, public: [u64],
+) -> gkr_keccak.Proof<transcript.poseidon2.Digest> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.ProverError } {
+    circuit.prove<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(inputs, public)?
+}
+
+/// Check a proof against the full circuit.
+pub fn Poseidon2Rate4.verify(
+    circuit: gkr_keccak.Blueprint, public: [u64], proof: gkr_keccak.Proof<transcript.poseidon2.Digest>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    circuit.verify<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, proof)?
+}
+
+/// Commit to the wiring of a circuit, once. The key keeps the circuit.
+pub fn Poseidon2Rate4.preprocess(
+    move circuit: gkr_keccak.Blueprint,
+) -> gkr_keccak.BlueprintKey<transcript.poseidon2.Digest> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator,
+} fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.Blueprint.preprocess<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move circuit)?
+}
+
+/// Prove with fresh masks for a verifier that only has the key.
+pub fn Poseidon2Rate4.prove_succinct(
+    key: gkr_keccak.BlueprintKey<transcript.poseidon2.Digest>, inputs: gkr_keccak.Inputs, public: [u64],
+) -> gkr_keccak.SuccinctProof<transcript.poseidon2.Digest> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.ProverError } {
+    key.prove_succinct<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(inputs, public)?
+}
+
+/// Check an indexed proof against a pinned key.
+pub fn Poseidon2Rate4.verify_succinct(
+    vk: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>, public: [u64], proof: gkr_keccak.SuccinctProof<transcript.poseidon2.Digest>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    vk.verify_succinct<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, proof)?
+}
+
+pub fn Poseidon2Rate4.encode_key(vk: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>) -> Vec<u8> {
+    vk.to_bytes<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()
+}
+
+/// Fails on another suite, version or length, and on unsupported shapes.
+pub fn Poseidon2Rate4.decode_key(
+    bytes: [u8],
+) -> gkr_keccak.BlueprintVk<transcript.poseidon2.Digest> fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.BlueprintVk.from_bytes<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bytes)?
+}
+
+pub fn Poseidon2Rate4.encode_proof(proof: gkr_keccak.SuccinctProof<transcript.poseidon2.Digest>) -> Vec<u8> {
+    proof.to_bytes<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()
+}
+
+/// Fails on another suite, version or length.
+pub fn Poseidon2Rate4.decode_proof(
+    bytes: [u8],
+) -> gkr_keccak.SuccinctProof<transcript.poseidon2.Digest> fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.SuccinctProof.from_bytes<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bytes)?
+}
+
+/// SHAKE256 with 40-byte digests at rate 1/2.
+@derive(Copy)
+pub struct Shake256_320 {}
+
+/// Prove a circuit with fresh masks.
+pub fn Shake256_320.prove(
+    circuit: gkr_keccak.Blueprint, inputs: gkr_keccak.Inputs, public: [u64],
+) -> gkr_keccak.Proof<[u8; 40]> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.ProverError } {
+    circuit.prove<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(inputs, public)?
+}
+
+/// Check a proof against the full circuit.
+pub fn Shake256_320.verify(
+    circuit: gkr_keccak.Blueprint, public: [u64], proof: gkr_keccak.Proof<[u8; 40]>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    circuit.verify<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(public, proof)?
+}
+
+/// Commit to the wiring of a circuit, once. The key keeps the circuit.
+pub fn Shake256_320.preprocess(
+    move circuit: gkr_keccak.Blueprint,
+) -> gkr_keccak.BlueprintKey<[u8; 40]> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator,
+} fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.Blueprint.preprocess<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(move circuit)?
+}
+
+/// Prove with fresh masks for a verifier that only has the key.
+pub fn Shake256_320.prove_succinct(
+    key: gkr_keccak.BlueprintKey<[u8; 40]>, inputs: gkr_keccak.Inputs, public: [u64],
+) -> gkr_keccak.SuccinctProof<[u8; 40]> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.ProverError } {
+    key.prove_succinct<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(inputs, public)?
+}
+
+/// Check an indexed proof against a pinned key.
+pub fn Shake256_320.verify_succinct(
+    vk: gkr_keccak.BlueprintVk<[u8; 40]>, public: [u64], proof: gkr_keccak.SuccinctProof<[u8; 40]>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    vk.verify_succinct<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(public, proof)?
+}
+
+pub fn Shake256_320.encode_key(vk: gkr_keccak.BlueprintVk<[u8; 40]>) -> Vec<u8> {
+    vk.to_bytes<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>()
+}
+
+/// Fails on another suite, version or length, and on unsupported shapes.
+pub fn Shake256_320.decode_key(
+    bytes: [u8],
+) -> gkr_keccak.BlueprintVk<[u8; 40]> fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.BlueprintVk.from_bytes<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(bytes)?
+}
+
+pub fn Shake256_320.encode_proof(proof: gkr_keccak.SuccinctProof<[u8; 40]>) -> Vec<u8> {
+    proof.to_bytes<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>()
+}
+
+/// Fails on another suite, version or length.
+pub fn Shake256_320.decode_proof(
+    bytes: [u8],
+) -> gkr_keccak.SuccinctProof<[u8; 40]> fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.SuccinctProof.from_bytes<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(bytes)?
+}

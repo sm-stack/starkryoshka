@@ -129,7 +129,9 @@ priv fn ground<D: std.Copy, C: transcript.Coins<D> + std.Storable, S: transcript
 }
 
 /// Check every record, and that no tampered copy passes.
-pub fn verify(text: str, guest: interop.leanvm.Guest) -> Tally fails { Refusal } {
+pub fn verify(
+    text: str, guest: interop.leanvm.Guest, circuits: interop.client.Circuits,
+) -> Tally needs { std.tasks.Tasks } fails { Refusal } {
     let tally = Tally { records: 0, tampered: 0 }
     for line in std.text.lines(text) {
         let parts = std.text.split(line, " ")
@@ -140,18 +142,23 @@ pub fn verify(text: str, guest: interop.leanvm.Guest) -> Tally fails { Refusal }
                 std.text.from_hex(p) catch { std.Malformed { .. } => fail .Malformed { record: tally.records } }
             })
         }
-        if !holds(kind, fields, guest) { fail .Rejected { record: tally.records } }
+        if !holds(kind, fields, guest, circuits) { fail .Rejected { record: tally.records } }
         // A verifier fixes the difficulty, so a nonce says nothing about that field.
         let first = if kind.starts_with("grind") { 1u64 } else { 0 }
+        let copies: Vec<(u64, Vec<u8>)> = []
         for at in first..fields.len() {
-            let original = fields[at].clone()
-            for copy in changed(original) {
-                fields[at] = copy.clone()
-                if holds(kind, fields, guest) { fail .TamperedAccepted { record: tally.records, field: at } }
-                tally.tampered += 1
-            }
-            fields[at] = move original
+            for copy in changed(fields[at]) { copies.push((at, copy.clone())) }
         }
+        let passed = std.tasks.par_map_dynamic(copies, 1) { c =>
+            let (at, copy) = c
+            let changed_fields = fields[..].to_vec()
+            changed_fields[at] = copy.clone()
+            holds(kind, changed_fields, guest, circuits)
+        }
+        for i in 0..passed.len() {
+            if passed[i] { fail .TamperedAccepted { record: tally.records, field: copies[i].0 } }
+        }
+        tally.tampered += copies.len()
         tally.records += 1
     }
     tally
@@ -173,7 +180,7 @@ priv fn changed(bytes: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest) -> bool {
+priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest, circuits: interop.client.Circuits) -> bool {
     let checked: Option<bool> = match (kind, f.len()) {
         ("binary", 6) => binary_holds(f, .None)
         ("frontier", 7) => binary_holds(f, .Some(f[6]))
@@ -184,7 +191,7 @@ priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest) -> bool {
             f, { b => digest(b) })
         ("grind.stage_a", 4) => ground_holds<transcript.poseidon2.Digest, transcript.poseidon2.StageA, transcript.poseidon2.Poseidon2>(
             f, { b => lanes(b) })
-        _ => interop.leanvm.holds(kind, f, guest)
+        _ => if kind.starts_with("leanvm") { interop.leanvm.holds(kind, f, guest) } else { interop.client.holds(kind, f, circuits) }
     }
     checked ?? false
 }

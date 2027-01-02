@@ -1,0 +1,447 @@
+/// Prover of the 24 chi sumchecks, over the bit, the instance and the row variables.
+///
+/// The sum is over `e_j w_l(z) (b_l + b_(l+2) + b_(l+1) b_(l+2))`, with the instances' equality table `e` and weights
+/// `w` of the lanes. While the bits are folded, a product of two folded lanes is determined by products of subset
+/// sums of their bits. These are bits themselves, so an instance sum is a sum of subsets of `e`: one table lookup per
+/// eight instances.
+namespace gkr_keccak
+
+/// Instances in a block, whose bits share a vector.
+const BLOCK: u64 = 128
+/// Blocks with subset tables of their own. Larger batches scale the sums of whole groups.
+const GROUP: u64 = 32
+
+/// Bit `z` of lane `l` of 128 states.
+priv struct Planes { at: [[simd<u64, 2>; 64]; 25] }
+
+/// Transpose two bit matrices, one per vector lane.
+@inline(always)
+priv fn transpose(mut a: [simd<u64, 2>; 64]) {
+    let (j, mask) = (32u64, 0x0000_0000_ffff_ffffu64)
+    while j != 0 {
+        let m = std.simd.u64x2.splat(mask)
+        let base = 0u64
+        while base < 64 {
+            for k in base..base + j {
+                let (x, y) = (a[k & 63], a[(k + j) & 63])
+                let t = ((x >> j) ^ y) & m
+                a[(k + j) & 63] = y ^ t
+                a[k & 63] = x ^ (t << j)
+            }
+            base += 2 * j
+        }
+        j /= 2
+        mask ^= mask << j
+    }
+}
+
+/// Slice up to 128 states. Missing ones count as zero.
+priv fn slice_states(states: [[u64; 25]], mut out: Planes) {
+    let zero: [u64; 25] = [0; 25]
+    for l in 0..25u64 {
+        for i in 0..64u64 {
+            let low = if i < states.len() { states[i][l] } else { zero[l] }
+            let high = if 64 + i < states.len() { states[64 + i][l] } else { zero[l] }
+            out.at[l][i] = std.simd.u64x2.from_array([low, high])
+        }
+        transpose(mut out.at[l])
+    }
+}
+
+/// For each remaining bit pair, its difference for every one of at most 243 patterns of the folded variables. Each of these selects 0, 1
+/// or their sum, and the first variable is the lowest digit in base three.
+@inline(always)
+priv fn spread(bits: [simd<u64, 2>; 64], round: u64, mut out: [simd<u64, 2>; 243]) {
+    let d = 1u64 << round
+    for z in 0..32 / d {
+        for a in 0..d { out[(z * d + a) & 127] = bits[(2 * d * z + a) & 63] ^ bits[(2 * d * z + d + a) & 63] }
+    }
+    // Expand from the back, where the result is longer than its source.
+    let (len, done) = (32u64, 1u64)
+    for _ in 0..round {
+        for back in 1..=len / 2 {
+            let g = len / 2 - back
+            for down in 1..=done {
+                let j = done - down
+                let (lo, hi) = (out[2 * g * done + j], out[(2 * g + 1) * done + j])
+                out[(3 * g + 2) * done + j] = lo ^ hi
+                out[(3 * g + 1) * done + j] = hi
+                out[3 * g * done + j] = lo
+            }
+        }
+        len /= 2
+        done *= 3
+    }
+}
+
+/// Patterns of a round times its bit pairs.
+priv fn pattern_count(round: u64) -> u64 {
+    let n = 32u64
+    for _ in 0..round { n = n / 2 * 3 }
+    n
+}
+
+/// Sums over instances for the five lanes of a row: one per pattern.
+priv struct RowSums { at: [[Split; 256]; 5] }
+
+/// The instances of a block below `active`.
+priv fn prefix_mask(active: u64, block: u64) -> simd<u64, 2> {
+    let halves = [0u64, 0]
+    for h in 0..2u64 {
+        let count = active.saturating_sub(BLOCK * block + 64 * h)
+        halves[h] = if count >= 64 { std.u64.MAX } else { (1u64 << count) - 1 }
+    }
+    std.simd.u64x2.from_array(halves)
+}
+
+/// The prover of one layer at a time. It keeps its buffers.
+priv struct Chi {
+    planes: Vec<Planes>
+    /// Two tables per block of the first group.
+    tables: Vec<Subsets>
+    /// Equality table of the groups.
+    groups: Vec<[u64; 3]>
+    /// Lanes from 4 on only count in this many instances.
+    active: u64
+    count: u64
+    /// Challenges of the instance variables.
+    batch: Vec<[u64; 3]>
+    /// Lane weights at every bit position left.
+    weights: Vec<[[u64; 3]; 25]>
+    /// The instance sums of the chi outputs at every bit position left.
+    values: Vec<[[u64; 3]; 25]>
+    quadratic: Vec<[[u64; 3]; 25]>
+    /// Sums of each unit of blocks, and their totals by lane row. Only the patterns of a round are ever written.
+    parts: Vec<RowSums>
+    totals: Vec<RowSums>
+    instances: Instances
+}
+
+pub fn Chi.new() -> Chi {
+    Chi {
+        planes: [], tables: [], groups: [], active: 0, count: 0, batch: [], weights: [], values: [], quadratic: [],
+        parts: [], totals: [], instances: Instances.new(),
+    }
+}
+
+/// Blocks per task. A task visits each block's tables once, so small batches are split by rows instead.
+priv fn Chi.unit(c: Chi) -> u64 { std.num.max(2, std.num.min(GROUP, c.planes.len() / 16)) }
+
+/// Start a layer over its states, at the instance coordinates of its claim.
+pub fn Chi.load(
+    mut c: Chi, states: [[u64; 25]], active: u64, move batch: Vec<[u64; 3]>, move weights: Vec<[[u64; 3]; 25]>,
+) needs { std.tasks.Tasks } {
+    c.active = std.num.min(active, states.len())
+    c.count = states.len()
+    let blocks = (states.len() + BLOCK - 1) / BLOCK
+    if c.planes.len() != blocks {
+        c.planes = Vec.filled(blocks, Planes { at: [[std.simd.u64x2.splat(0); 64]; 25] })
+        c.tables = []
+        for _ in 0..2 * std.num.min(blocks, GROUP) { c.tables.push(Subsets.empty()) }
+    }
+    std.tasks.par_for_chunks_mut(mut c.planes, 4) { k, mut out =>
+        for i in 0..out.len() {
+            let from = (4 * k + i) * BLOCK
+            slice_states(states[from..std.num.min(from + BLOCK, states.len())], mut out[i])
+        }
+    }
+    let split = std.num.min(batch.len(), (GROUP * BLOCK).trailing_zeros())
+    let low = kernel(batch[..split])
+    let low_ = low[..]
+    std.tasks.par_for_chunks_mut(mut c.tables, 8) { k, mut out =>
+        for i in 0..out.len() {
+            let from = std.num.min((8 * k + i) * 64, low_.len())
+            out[i].fill(low_[from..std.num.min(from + 64, low_.len())])
+        }
+    }
+    c.groups = kernel(batch[split..])
+    c.batch = move batch
+    c.weights = move weights
+}
+
+/// Which bits [[Chi.sums]] adds up: those of the chi outputs, or the products of a round's patterns.
+@derive(Copy)
+priv enum Terms { Outputs, Round(u64) }
+
+/// Add a block to the sums of five lanes, of which those from `whole` on are limited to the instances in `limited`.
+@inline(never)
+priv fn add_block(
+    low: Subsets, high: Subsets, planes: Planes, y: u64, terms: Terms, whole: u64, limited: simd<u64, 2>, mut out: RowSums,
+) {
+    let spreads: [[simd<u64, 2>; 243]; 5] = [[std.simd.u64x2.splat(0); 243]; 5]
+    let n = 64u64
+    match terms {
+        .Outputs => for i in 0..5u64 {
+            for z in 0..64u64 {
+                let (p, q) = (planes.at[5 * y + (i + 1) % 5][z], planes.at[5 * y + (i + 2) % 5][z])
+                spreads[i][z] = planes.at[5 * y + i][z] ^ (~p & q)
+            }
+        }
+        .Round(round) => {
+            n = pattern_count(round)
+            for i in 0..5u64 { spread(planes.at[5 * y + i], round, mut spreads[i]) }
+            // The first two lanes are still needed after their products.
+            for k in 0..n {
+                let (a, b) = (spreads[0][k], spreads[1][k])
+                spreads[0][k] = b & spreads[2][k]
+                spreads[1][k] = spreads[2][k] & spreads[3][k]
+                spreads[2][k] = spreads[3][k] & spreads[4][k]
+                spreads[3][k] = spreads[4][k] & a
+                spreads[4][k] = a & b
+            }
+        }
+    }
+    let lanes = if limited.lane(0) == 0 { whole } else { 5 }
+    for i in 0..lanes {
+        let mask = if i < whole { ~std.simd.u64x2.splat(0) } else { limited }
+        for k in 0..n {
+            let v = spreads[i][k & 255] & mask
+            out.at[i][k & 255] = out.at[i][k & 255].xor(low.at(v.lane(0))).xor(high.at(v.lane(1)))
+        }
+    }
+}
+
+/// Bits that [[Chi.sums]] adds up per lane.
+priv fn Terms.count(t: Terms) -> u64 {
+    match t {
+        .Outputs => 64
+        .Round(round) => pattern_count(round)
+    }
+}
+
+/// Write the instance sums of every lane to `totals`, one per pattern or output bit.
+priv fn Chi.sums(mut c: Chi, terms: Terms) needs { std.tasks.Tasks } {
+    let (size, n) = (c.unit(), terms.count())
+    let units = (c.planes.len() + size - 1) / size
+    // Row groups per unit.
+    let split = if units > 1 && units < 8 && std.tasks.Tasks.width() > 1 { 5u64 } else { 1 }
+    let parts: Vec<RowSums> = []
+    if units == 1 {
+        parts = move c.totals
+        c.totals = []
+    } else {
+        parts = move c.parts
+        c.parts = []
+    }
+    if parts.len() != 5 * units { parts = Vec.filled(5 * units, RowSums { at: [[Split.zero(); 256]; 5] }) }
+    std.tasks.par_for_chunks_mut(mut parts, 5 / split) { k, mut out =>
+        let (unit, first) = (k / split, k % split)
+        for i in 0..out.len() { for l in 0..5u64 { for j in 0..n { out[i].at[l][j & 255] = Split.zero() } } }
+        for b in unit * size..std.num.min((unit + 1) * size, c.planes.len()) {
+            let limited = prefix_mask(c.active, b)
+            let at = 2 * (b % GROUP)
+            for i in 0..out.len() {
+                let y = first + i
+                add_block(c.tables[at], c.tables[at + 1], c.planes[b], y, terms, if y == 0 { 4 } else { 0 }, limited, mut out[i])
+            }
+        }
+    }
+    if units == 1 {
+        c.totals = move parts
+        return
+    }
+    let per_group = GROUP / size
+    let (parts_, groups) = (parts[..], c.groups[..])
+    if c.totals.len() != 5 { c.totals = Vec.filled(5, RowSums { at: [[Split.zero(); 256]; 5] }) }
+    // Few sums are faster to add up than to hand out.
+    std.tasks.par_for_chunks_mut(mut c.totals, if units * n < 1024 { 5 } else { 1 }) { first, mut out =>
+        for y in 0..out.len() {
+            for i in 0..5u64 {
+                for k in 0..n {
+                    let (total, part) = (Split.zero(), Split.zero())
+                    for u in 0..units {
+                        part = part.xor(parts_[5 * u + first + y].at[i][k & 255])
+                        if (u + 1) % per_group == 0 || u + 1 == units {
+                            if groups.len() == 1 { total = part } else {
+                                total = total.xor(Split.of(mul3(part.get(), groups[u / per_group])))
+                            }
+                            part = Split.zero()
+                        }
+                    }
+                    out[y].at[i][k & 255] = total
+                }
+            }
+        }
+    }
+    c.parts = move parts
+}
+
+/// Coefficients of round `point.len()` < 6, the linear one left out.
+priv fn Chi.bit_round(
+    mut c: Chi, states: [[u64; 25]], point: [leanvm_verifier.E],
+) -> [[u64; 3]; 3] needs { std.tasks.Tasks, leanvm_verifier.Trace } {
+    let round = point.len()
+    let pairs = 32u64 >> round
+    if round == 0 {
+        c.sums(.Outputs)
+        c.values = Vec.filled(64, [ZERO3; 25])
+        for z in 0..64u64 { for l in 0..25u64 { c.values[z][l] = c.totals[l / 5].at[l % 5][z].get() } }
+    } else {
+        let r = point[round - 1].limbs()
+        let (factor, bend) = (prover_isa.Factor.new(r), prover_isa.Factor.new(add3(square3(r), r)))
+        for z in 0..2 * pairs {
+            for l in 0..25u64 {
+                let w = prover_isa.Pair.of(c.weights[2 * z][l], c.values[2 * z][l])
+                let d = w.xor(prover_isa.Pair.of(c.weights[2 * z + 1][l], c.values[2 * z + 1][l]))
+                let (a, b) = w.xor(factor.times(d)).get()
+                c.weights[z][l] = a
+                c.values[z][l] = add3(b, bend.times(prover_isa.Pair.of(c.quadratic[z][l], ZERO3)).get().0)
+            }
+        }
+    }
+    if round == 5 && c.active == c.count {
+        if c.last_products(states, point) is .Some(products) { return products }
+    }
+    c.sums(.Round(round))
+    // A folded product is the combination of the three products of a variable's patterns by 1 + r, r and r (1 + r).
+    let scale = [ONE3][..].to_vec()
+    for x in point {
+        let r = x.limbs()
+        let s = add3(r, ONE3)
+        let next = Vec.with_capacity<[u64; 3]>(3 * scale.len())
+        for f in [s, r, mul3(r, s)] { for v in scale { next.push(mul3(v, f)) } }
+        scale = move next
+    }
+    c.quadratic = Vec.filled(pairs, [ZERO3; 25])
+    for z in 0..pairs {
+        for l in 0..25u64 {
+            let total = prover_isa.Wide.default()
+            for k in 0..scale.len() {
+                total = total.xor(prover_isa.Wide.product(c.totals[l / 5].at[l % 5][(z * scale.len() + k) & 255].get(), scale[k]))
+            }
+            c.quadratic[z][l] = total.reduce()
+        }
+    }
+    let (first, second) = (prover_isa.WidePair.zero(), prover_isa.WidePair.zero())
+    for z in 0..pairs {
+        for l in 0..25u64 {
+            // (w + dw X) (v + (dv + q) X + q X^2)
+            let (w, v, q) = (c.weights[2 * z][l], c.values[2 * z][l], c.quadratic[z][l])
+            let (dw, dv) = (add3(w, c.weights[2 * z + 1][l]), add3(v, c.values[2 * z + 1][l]))
+            first = first.xor(prover_isa.WidePair.product(prover_isa.Pair.of(w, w), prover_isa.Pair.of(v, q)))
+            second = second.xor(prover_isa.WidePair.product(prover_isa.Pair.of(dw, dw), prover_isa.Pair.of(add3(dv, q), q)))
+        }
+    }
+    let (c0, wq) = first.reduce().get()
+    let (dvq, c3) = second.reduce().get()
+    [c0, add3(wq, dvq), c3]
+}
+
+/// The last bit round without the products of single lanes: only two weighted sums of them matter. None if a weight is
+/// zero.
+priv fn Chi.last_products(
+    c: Chi, states: [[u64; 25]], point: [leanvm_verifier.E],
+) -> Option<[[u64; 3]; 3]> needs { std.tasks.Tasks, leanvm_verifier.Trace } {
+    let weights: Vec<[u64; 3]> = []
+    for l in 0..25u64 { weights.push(add3(c.weights[0][l], c.weights[1][l])) }
+    for l in 0..25u64 { weights.push(c.weights[1][l]) }
+    for w in weights { if is_zero(w) { return .None } }
+    let (inverted, scales): (Vec<[u64; 3]>, Vec<prover_isa.Factor>) = (inverses(weights), [])
+    for y in 0..5u64 {
+        let (a, b) = (5 * y, 25 + 5 * y)
+        let (p, q) = (Cycle.new(weights[a..a + 5], inverted[a..a + 5]), Cycle.new(weights[b..b + 5], inverted[b..b + 5]))
+        for i in 0..5u64 { scales.push(prover_isa.Factor.of(p.scale[i], q.scale[i])) }
+    }
+    let (lut, equality) = (Subsets.new(kernel(leanvm_verifier.limbs_of(point))), kernel(c.batch))
+    let sums: Vec<[[u64; 3]; 2]> = Vec.filled((states.len() + PART - 1) / PART, [ZERO3; 2])
+    let (scales_, equality_) = (scales[..], equality[..])
+    std.tasks.par_for_chunks_mut(mut sums, 1) { k, mut out =>
+        let total = prover_isa.WidePair.zero()
+        for j in k * PART..std.num.min((k + 1) * PART, states.len()) {
+            let e = prover_isa.Pair.of(equality_[j], equality_[j])
+            total = total.xor(prover_isa.WidePair.product(difference_products(states[j], lut, scales_), e))
+        }
+        let (a, b) = total.reduce().get()
+        out[0] = [a, b]
+    }
+    let (constant, quadratic, cubic) = (prover_isa.Wide.default(), ZERO3, ZERO3)
+    for l in 0..25u64 {
+        constant = constant.xor(prover_isa.Wide.product(c.weights[0][l], c.values[0][l]))
+        quadratic = add3(quadratic, mul3(weights[l], add3(c.values[0][l], c.values[1][l])))
+    }
+    for s in sums {
+        cubic = add3(cubic, s[0])
+        quadratic = add3(quadratic, s[1])
+    }
+    .Some([constant.reduce(), quadratic, cubic])
+}
+
+/// The products of neighbours in the differences between the word halves of a state, under two sets of weights.
+@inline(always)
+priv fn difference_products(state: [u64; 25], lut: Subsets, scales: [prover_isa.Factor]) -> prover_isa.Pair {
+    let (sum, root) = (prover_isa.WidePair.zero(), prover_isa.Pair.of(ZERO3, ZERO3))
+    for y in 0..5u64 {
+        let x: [prover_isa.Pair; 5] = [root; 5]
+        for i in 0..5u64 {
+            let w = state[5 * y + i]
+            let v = lut.low_half(w ^ (w >> 32))
+            x[i] = scales[5 * y + i].times(prover_isa.Pair.of(v, v))
+        }
+        sum = sum.xor(prover_isa.WidePair.product(x[0].xor(x[2]), x[1].xor(x[4])))
+        sum = sum.xor(prover_isa.WidePair.product(x[3].xor(x[4]), x[2].xor(x[3])))
+        root = root.xor(x[3])
+    }
+    sum.xor(prover_isa.WidePair.product(root, root)).reduce()
+}
+
+/// Rounds before the row variables.
+pub fn Chi.rounds(c: Chi) -> u64 { 6 + c.batch.len() }
+
+/// The round after the challenges `point`, whose values at 0 and 1 add up to `claim`.
+pub fn Chi.round(
+    mut c: Chi, states: [[u64; 25]], point: [leanvm_verifier.E], claim: [u64; 3],
+) -> [[u64; 3]; 3] needs { std.tasks.Tasks, leanvm_verifier.Trace } {
+    if point.len() < 6 { return c.bit_round(states, point) }
+    c.take_last(states, point)
+    c.instances.round(point.len() - 6, claim)
+}
+
+/// Fold by the last challenge, which starts the instance rounds if it is the sixth.
+priv fn Chi.take_last(
+    mut c: Chi, states: [[u64; 25]], point: [leanvm_verifier.E],
+) needs { std.tasks.Tasks, leanvm_verifier.Trace } {
+    let r = point[point.len() - 1].limbs()
+    if point.len() > 6 {
+        c.instances.advance(point.len() - 7, r)
+        return
+    }
+    let weights = [ZERO3; 25]
+    for l in 0..25u64 { weights[l] = add3(c.weights[0][l], mul3(r, add3(c.weights[0][l], c.weights[1][l]))) }
+    c.instances.load(states, c.active, c.batch, weights, point)
+}
+
+/// The lane rows once all instance challenges are known: five lanes and their weights each.
+pub fn Chi.finish(
+    mut c: Chi, states: [[u64; 25]], point: [leanvm_verifier.E],
+) -> Vec<[[u64; 3]; 10]> needs { std.tasks.Tasks, leanvm_verifier.Trace } {
+    c.take_last(states, point)
+    c.instances.rows()
+}
+
+/// Fold lane rows by a challenge.
+priv fn fold_lane_rows(rows: [[[u64; 3]; 10]], r: [u64; 3]) -> Vec<[[u64; 3]; 10]> {
+    let out: Vec<[[u64; 3]; 10]> = Vec.filled(rows.len() / 2, [ZERO3; 10])
+    for i in 0..out.len() {
+        for c in 0..10u64 { out[i][c] = add3(rows[2 * i][c], mul3(r, add3(rows[2 * i][c], rows[2 * i + 1][c]))) }
+    }
+    out
+}
+
+/// A round over the lane rows.
+priv fn lane_row_round(rows: [[[u64; 3]; 10]]) -> [[u64; 3]; 3] {
+    let (c0, c2, c3) = (prover_isa.Wide.default(), prover_isa.Wide.default(), prover_isa.Wide.default())
+    for k in 0..rows.len() / 2 {
+        let (a, b) = (rows[2 * k], rows[2 * k + 1])
+        for i in 0..5u64 {
+            let (j, l) = ((i + 1) % 5, (i + 2) % 5)
+            // (w + dw X) (v + s X + q X^2)
+            let (w, dw, q) = (a[5 + i], add3(a[5 + i], b[5 + i]), mul3(add3(a[j], b[j]), add3(a[l], b[l])))
+            let low = add3(add3(a[i], a[l]), mul3(a[j], a[l]))
+            let high = add3(add3(b[i], b[l]), mul3(b[j], b[l]))
+            c0 = c0.xor(prover_isa.Wide.product(w, low))
+            c3 = c3.xor(prover_isa.Wide.product(dw, q))
+            c2 = c2.xor(prover_isa.Wide.product(w, q)).xor(prover_isa.Wide.product(dw, add3(add3(low, high), q)))
+        }
+    }
+    [c0.reduce(), c2.reduce(), c3.reduce()]
+}

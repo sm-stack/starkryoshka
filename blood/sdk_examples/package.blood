@@ -1,0 +1,5 @@
+/// Programs with a `main`, which a package that others import cannot have.
+Package {
+    name: "sdk_examples"
+    deps: [Dep { name: "transcript" }, Dep { name: "leanvm_verifier" }, Dep { name: "leanpcs" }, Dep { name: "gkr_keccak" }, Dep { name: "sdk" }]
+}

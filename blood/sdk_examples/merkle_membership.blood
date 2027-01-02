@@ -1,0 +1,31 @@
+/// Depth-32 membership with a nullifier derived from the same secret.
+namespace sdk_examples.merkle_membership
+
+/// Fails if any step does.
+pub fn run() needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let witness = gkr_keccak.Secret { secret: [42; 32], siblings: [], path_bits: [] }
+    for i in 0..32u64 {
+        witness.siblings.push([(i + 1).to_u8(); 32])
+        witness.path_bits.push(i % 3 == 0)
+    }
+    let .Some(statement) = gkr_keccak.GkrKeccakMembership.statement(.Keccak256, witness) else { fail .InvalidCircuitShape }
+    let circuit = gkr_keccak.merkle_membership(32, .Keccak256)?
+    let private = gkr_keccak.Inputs { words: sdk.common.words(witness.secret), bits: witness.path_bits.clone() }
+    for s in witness.siblings { private.words.append_copy(sdk.common.words(s)) }
+    // Applications pin the expected root and reject previously used nullifiers.
+    let public = sdk.common.words(statement.root)
+    public.append_copy(sdk.common.words(statement.nullifier))
+    // Preprocess once and pin this RVM-compatible key before accepting proofs.
+    let key = sdk.Poseidon2Rate4.preprocess(move circuit)?
+    let proof = sdk.Poseidon2Rate4.prove_succinct(key, private, public)?
+    sdk.Poseidon2Rate4.verify_succinct(key.vk(), public, proof)?
+}
+
+pub fn main() fails { gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        run()?
+        std.sys.Stdio.write_out("Verified depth-32 membership and nullifier\n")?
+    }
+}

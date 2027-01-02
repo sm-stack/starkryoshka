@@ -1,0 +1,177 @@
+/// The public table of a circuit's equations. Every nonzero term is one word, and zero words are inactive.
+namespace gkr_keccak
+
+/// Field starts in a word of the index, LSB first: the exponent of alpha, the cell's slot and lane, the source and the
+/// destination bit, and the selectors of the kind. The address of an extra output reuses the exponent bits, with its
+/// five lane bits just above the batch address.
+@derive(Copy)
+priv struct Layout { slot: u64, lane: u64, src: u64, dst: u64, kind: u64 }
+
+pub fn Layout.new(log_batch: u64) -> Layout {
+    let (slot, lane) = if log_batch > STANDARD_LOG_BATCH { (22u64, 38u64) } else { (20u64, 32u64) }
+    Layout { slot, lane, src: lane + 7, dst: lane + 13, kind: lane + 19 }
+}
+
+/// Large tables have no room for twelve selectors. They split the kind into two one-hot groups.
+pub fn Layout.factored(l: Layout) -> bool { l.slot == 22 }
+
+pub fn Layout.slot_bits(l: Layout) -> u64 { l.lane - l.slot }
+
+/// The factors of the products for alpha, slot and lane, source, destination and output address. The widest group grows
+/// from seven to eight bits. From `kind` on, factors belong to the output address in the low bits.
+pub fn Layout.ranges(l: Layout) -> [[u64; 2]; 13] {
+    let mid = l.slot + (l.slot_bits() + 1) / 2
+    let output = l.kind + l.slot_bits()
+    [
+        [0, 7], [7, 14], [14, l.slot], [l.slot, mid], [mid, l.lane], [l.lane, l.src], [l.src, l.src + 3],
+        [l.src + 3, l.dst], [l.dst, l.dst + 3], [l.dst + 3, l.kind], [l.kind, l.kind + mid - l.slot],
+        [l.kind + mid - l.slot, output], [output, output + 5],
+    ]
+}
+
+/// The bit of a word that a factor reads.
+pub fn Layout.bit(l: Layout, i: u64) -> u64 { if i < l.kind { i } else { i - l.kind } }
+
+// What a word says about its cell. See [[Game.index_wiring]] for the coefficient of each kind.
+const KINDS: u64 = 12
+const KIND_WORD: u64 = 0
+const KIND_ZERO: u64 = 1
+const KIND_LAST: u64 = 2
+const KIND_SHIFT: u64 = 3
+const KIND_PUBLIC: u64 = 4
+const KIND_EXTRACT: u64 = 5
+const KIND_SINGLE: u64 = 6
+const KIND_BYTE: u64 = 7
+const KIND_LITERAL: u64 = 8
+const KIND_OUTPUT: u64 = 9
+const KIND_PAIR: u64 = 10
+const KIND_SWAPPED: u64 = 11
+
+/// One term. Fails if a field overflows.
+pub fn Layout.entry(
+    l: Layout, k: u64, slot: u64, lane: u64, src: u64, dst: u64, kind: u64,
+) -> u64 fails { leanvm_verifier.VerifierError } {
+    let fits = k < 1u64 << l.slot && slot < 1u64 << l.slot_bits() && lane < 128 && src < 64 && dst < 64
+    require(fits, .ArithmeticOverflow)?
+    let flags = if l.factored() { (1u64 << (kind / 4)) | (1u64 << (3 + kind % 4)) } else { 1u64 << kind }
+    k | (slot << l.slot) | (lane << l.lane) | (src << l.src) | (dst << l.dst) | (flags << l.kind)
+}
+
+/// The terms of a circuit, padded with zeros.
+priv fn encode_index(bp: Blueprint) -> Vec<u64> fails { leanvm_verifier.VerifierError } {
+    let l = Layout.new(variables(bp) - 6)
+    let (out, exponent): (Vec<u64>, u64) = ([], table_width(bp.batch) * bp.batch)
+    for constraint in bp.constraints {
+        let k = exponent
+        exponent += 1
+        match constraint {
+            .Copy(a, b) => for i in [a, b] { out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_WORD)?) }
+            .Xor(ids) => for i in ids { out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_WORD)?) }
+            .Delta(ids) => for i in ids { out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_WORD)?) }
+            .ConstPin(i, value) => {
+                out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_WORD)?)
+                l.literals(mut out, k, value)?
+            }
+            .Pack { out: i, parts, literal } => {
+                out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_WORD)?)
+                l.literals(mut out, k, literal)?
+                l.projections(mut out, k, parts)?
+            }
+            .Extract { out: i, from, bit } => {
+                out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_WORD)?)
+                out.push(l.entry(k, from / 32, from % 32, bit, 0, KIND_EXTRACT)?)
+            }
+            .PublicPin(i, index) => out.push(l.entry(index, i / 32, i % 32, 0, 0, KIND_PUBLIC)?)
+            .Broadcast(i) => {
+                out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_WORD)?)
+                out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_ZERO)?)
+            }
+            .Select(delta, a, chosen) => {
+                for i in [a, chosen] { out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_WORD)?) }
+                let lane = delta % 32
+                out.push(l.entry(k, delta / 32, 64 + 2 * (lane / 4) + lane % 4 - 1, 0, 0, KIND_WORD)?)
+            }
+            .Mux(i) => {
+                for j in [i + 1, i + 3] { out.push(l.entry(k, j / 32, j % 32, 0, 0, KIND_WORD)?) }
+                for p in 0..2u64 { out.push(l.entry(k, i / 32, 64 + (i % 32) / 2 + p, 0, 0, KIND_WORD)?) }
+            }
+            .Add64(i) => {
+                let slot = i / 32
+                for j in i..i + 4 { out.push(l.entry(k, j / 32, j % 32, 0, 0, KIND_WORD)?) }
+                for lane in [4u64, 76, 77, 78] { out.push(l.entry(k + 1, slot, lane, 0, 0, KIND_WORD)?) }
+                out.push(l.entry(k + 2, slot, 3, 0, 0, KIND_WORD)?)
+                out.push(l.entry(k + 2, slot, 4, 0, 0, KIND_SHIFT)?)
+                out.push(l.entry(k + 3, slot, 4, 0, 0, KIND_LAST)?)
+                exponent += 3
+            }
+        }
+    }
+    for j in 0..bp.extra.len() {
+        let (k, i) = ((j / 21) | ((4 + j % 21) << l.slot_bits()), bp.extra[j])
+        out.push(l.entry(k, i / 32, i % 32, 0, 0, KIND_OUTPUT)?)
+    }
+    require(exponent <= 1u64 << l.slot && out.len() <= 1u64 << 26, .CommittedSize)?
+    let len = 1u64 << leanvm_verifier.log2_ceil(std.num.max(out.len(), 1u64 << 16))
+    out.reserve(len - out.len())
+    while out.len() < len { out.push(0) }
+    out
+}
+
+/// A literal byte occupies the source and the two low destination bits, which its position leaves unused.
+pub fn Layout.literals(l: Layout, mut out: Vec<u64>, k: u64, word: u64) fails { leanvm_verifier.VerifierError } {
+    for d in 0..8u64 {
+        let b = (word >> (8 * d)) & 255
+        if b != 0 { out.push(l.entry(k, 0, 0, b & 63, 8 * d + (b >> 6), KIND_LITERAL)?) }
+    }
+}
+
+/// Moves of bits, compressed to bytes and to pairs of neighbouring bytes in either order where they are aligned.
+pub fn Layout.projections(l: Layout, mut out: Vec<u64>, k: u64, parts: [[u64; 4]]) fails { leanvm_verifier.VerifierError } {
+    let at = 0u64
+    while at < parts.len() {
+        let (j, src, dst, len) = (parts[at][0], parts[at][1], parts[at][2], parts[at][3])
+        at += 1
+        if len == 8 && dst % 16 == 0 && src % 8 == 0 && at < parts.len() && parts[at] == [j, src ^ 8, dst + 8, 8] {
+            out.push(l.entry(k, j / 32, j % 32, src, dst, if src & 8 == 0 { KIND_PAIR } else { KIND_SWAPPED })?)
+            at += 1
+            continue
+        }
+        let offset = 0u64
+        while offset < len {
+            let (s, d) = (src + offset, dst + offset)
+            let byte = (s | d) % 8 == 0 && len - offset >= 8
+            out.push(l.entry(k, j / 32, j % 32, s, d, if byte { KIND_BYTE } else { KIND_SINGLE })?)
+            offset += if byte { 8 } else { 1 }
+        }
+    }
+}
+
+/// The index in a table of `2^n` words, next to the quadrants that stay zero.
+priv fn embed(words: [u64], n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(1u64 << n, 0)
+    let width = 1u64 << (n - 7)
+    let stride = (if words.len() == out.len() / 2 { 2 } else { 4 }) * width
+    let (from, at) = (0u64, 0u64)
+    while from < words.len() {
+        let len = std.num.min(width, words.len() - from)
+        let _ = std.slice.copy_from(mut out[at..at + len], words[from..from + len])
+        from += len
+        at += stride
+    }
+    out
+}
+
+/// The point of [[embed]]'s table for a point of the index. Coordinates are LSB first. Skip the high row bit, which is the
+/// quadrant's parity, and if possible also the low lane bit. Missing high bits are zero.
+priv fn extend_point(mut point: Vec<leanvm_verifier.E>, n: u64) {
+    let selectors = std.num.min(n - point.len(), 2)
+    while point.len() < n - selectors { point.push(zero()) }
+    insert_zeros(mut point, n - 7, selectors)
+}
+
+priv fn insert_zeros(mut point: Vec<leanvm_verifier.E>, at: u64, count: u64) {
+    let tail = point[at..].to_vec()
+    point.truncate(at)
+    for _ in 0..count { point.push(zero()) }
+    for x in tail { point.push(x) }
+}

@@ -14,7 +14,7 @@ test "every vector equals the output of Rust" {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
     } {
         let want = std.sys.Fs.read_text("interop/fixtures/vectors.txt")?
-        assert std.text.lines(want).len() == 349
+        assert std.text.lines(want).len() == 409
         same(interop.vectors.all()?, want)
     }
 }
@@ -30,14 +30,27 @@ test "openings and nonces equal the output of Rust" {
 
 @timeout(ms: 120000)
 test "proofs from Rust verify and tampered copies do not" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let proofs = std.sys.Fs.read_text("interop/fixtures/proofs.txt")?
-        assert interop.exchange.verify(proofs, interop.leanvm.Guest.none())? == interop.exchange.Tally { records: 36, tampered: 6291 }
+        assert interop.exchange.verify(proofs, interop.leanvm.Guest.none(), interop.client.Circuits.none())? == interop.exchange.Tally { records: 36, tampered: 6291 }
+    }
+}
+
+// The fixture has digests, as the proofs are 9 MB. Both languages draw the masks of a seed from the same bytes.
+@timeout(ms: 120000)
+test "client proofs equal the output of Rust, verify, and tampered copies do not" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let circuits = interop.client.Circuits.load()?
+        let proofs = interop.client.prove(1, circuits)?
+        same(interop.client.digests(proofs), std.sys.Fs.read_text("interop/fixtures/client_proofs.txt")?)
+        assert interop.exchange.verify(proofs, interop.leanvm.Guest.none(), circuits)? == interop.exchange.Tally { records: 30, tampered: 5413 }
     }
 }
 
 test "a proof with a wrong root is refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let proofs = std.sys.Fs.read_text("interop/fixtures/proofs.txt")?
         let lines = std.text.lines(proofs)
         let fields = std.text.split(lines[2], " ")
@@ -45,7 +58,7 @@ test "a proof with a wrong root is refused" {
         fields[3] = std.text.split(lines[1], " ")[3].clone()
         assert good != fields[3]
         lines[2] = std.text.join(fields, " ")
-        let refused = try interop.exchange.verify(std.text.join(lines, "\n"), interop.leanvm.Guest.none())
+        let refused = try interop.exchange.verify(std.text.join(lines, "\n"), interop.leanvm.Guest.none(), interop.client.Circuits.none())
         assert refused == .Err(interop.exchange.Refusal.Rejected { record: 2 })
     }
 }

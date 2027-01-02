@@ -12,19 +12,22 @@ use starkryoshka_transcript::{
 };
 use std::{hint::black_box, time::Instant};
 
-/// Best of `runs` timings, in nanoseconds per operation. The argument after `bench`, if any,
-/// selects the benchmarks with that text in their name.
-fn time<S>(
+/// Whether the filter on the command line is a part of a name. A `$` in it stands for the end of the name.
+pub fn selected(name: &str) -> bool {
+    std::env::args()
+        .nth(2)
+        .is_none_or(|part| format!("{name}$").contains(&part))
+}
+
+/// Best of `runs` timings, in nanoseconds per operation. Only for a selected name.
+pub fn time<S>(
     name: &str,
     runs: u32,
     ops: u64,
     mut setup: impl FnMut() -> S,
     mut work: impl FnMut(&mut S),
 ) {
-    if std::env::args()
-        .nth(2)
-        .is_some_and(|part| !name.contains(&part))
-    {
+    if !selected(name) {
         return;
     }
     let mut best = u128::MAX;

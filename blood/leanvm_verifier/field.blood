@@ -281,24 +281,31 @@ pub fn powers(base: E, count: u64) -> Vec<E> needs { Trace } {
     out
 }
 
+/// A growing span over GF(2) of the bits of elements.
+pub struct Span { priv pivots: Vec<[u64; 3]>, priv rank: u64 }
+
+pub fn Span.new() -> Span { Span { pivots: Vec.filled(192, [0u64; 3]), rank: 0 } }
+
+/// Add an element. Returns whether the span is all of E now.
+pub fn Span.extend(mut s: Span, v: E) -> bool {
+    let x = v.word
+    loop {
+        let j = if x[0] != 0 { 0u64 } else if x[1] != 0 { 1 } else if x[2] != 0 { 2 } else { break }
+        let i = 64 * j + x[j].trailing_zeros()
+        if s.pivots[i] == [0u64, 0, 0] {
+            s.pivots[i] = x
+            s.rank += 1
+            break
+        }
+        for k in 0..3u64 { x[k] ^= s.pivots[i][k] }
+    }
+    s.rank == 192
+}
+
 /// Whether the bits of `words` span all of E over GF(2). Privacy admission only: the rank of a
 /// masking map is not a field equality.
 pub fn full_rank(words: [E]) -> bool {
-    let pivots: Vec<[u64; 3]> = Vec.filled(192, [0u64; 3])
-    let rank = 0u64
-    for v in words {
-        let x = v.word
-        loop {
-            let j = if x[0] != 0 { 0u64 } else if x[1] != 0 { 1 } else if x[2] != 0 { 2 } else { break }
-            let i = 64 * j + x[j].trailing_zeros()
-            if pivots[i] == [0u64, 0, 0] {
-                pivots[i] = x
-                rank += 1
-                if rank == 192 { return true }
-                break
-            }
-            for k in 0..3u64 { x[k] ^= pivots[i][k] }
-        }
-    }
+    let span = Span.new()
+    for v in words { if span.extend(v) { return true } }
     false
 }

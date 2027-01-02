@@ -1,0 +1,595 @@
+/// Simulation of the masks, reconstruction of a real prover from a simulated transcript, and the linear algebra of what
+/// an opening shows.
+namespace gkr_keccak
+
+// The k-variable mask is the recurrence h[-1] = sum,
+// h[v] = X_v h[v-1] + a_v + b_v (X_v^2 + X_v) + c_v (X_v^3 + X_v).
+// Each innovation has Boolean sum zero, including the constant.
+priv fn mask_step(prev: [u64; 3], v: [[u64; 3]; 3], x: [u64; 3]) -> [u64; 3] {
+    let (square, sum) = (square3(x), add3(v[0], mul3(x, prev)))
+    add3(sum, add3(mul3(v[1], add3(square, x)), mul3(v[2], add3(mul3(square, x), x))))
+}
+
+priv fn mask_value(sum: [u64; 3], coeffs: [[[u64; 3]; 3]], point: [[u64; 3]]) -> [u64; 3] {
+    let h = sum
+    for i in 0..std.num.min(coeffs.len(), point.len()) { h = mask_step(h, coeffs[i], point[i]) }
+    h
+}
+
+priv fn XorShift.triple(mut r: XorShift, cubic: bool) -> [[u64; 3]; 3] {
+    [r.field(), r.field(), if cubic { r.field() } else { ZERO3 }]
+}
+
+test "all partial sums of a mask match" {
+    let (rng, coeffs): (XorShift, Vec<[[u64; 3]; 3]>) = (XorShift { state: 21 }, [])
+    let sum = rng.field()
+    for _ in 0..6u64 { coeffs.push(rng.triple(true)) }
+    let point = rng.point(6)
+    for k in 0..=6u64 {
+        let total = ZERO3
+        for suffix in 0..1u64 << (6 - k) {
+            let p = point.clone()
+            for i in k..6 { p[i] = [(suffix >> (i - k)) & 1, 0, 0] }
+            total = add3(total, mask_value(sum, coeffs, p))
+        }
+        assert total == mask_value(sum, coeffs, point[..k])
+    }
+}
+
+test "round messages couple" { provide { leanvm_verifier.Trace.Off } { check_coupling() } }
+
+/// For any two private round polynomials, translate independent masks bijectively to obtain exactly the same public
+/// polynomial. Its linear coefficient is fixed by the running public claim and higher powers.
+priv fn check_coupling() needs { leanvm_verifier.Trace, std.test.Asserts } {
+    let rng = XorShift { state: 12 }
+    for case in [[15u64, 1], [6, 0], [12, 0], [8, 1]] {
+        let (vars, cubic) = (case[0], case[1] == 1)
+        let (inverse, public, private) = (ZERO3, rng.field(), [rng.field(), rng.field()])
+        let rho = rng.field()
+        inverse = inverse3(rho)
+        for _ in 0..vars {
+            let (simulated, r) = (rng.triple(cubic), rng.field())
+            for side in 0..2u64 {
+                let (claim, hidden) = (private[side], rng.triple(cubic))
+                let (correction, mask) = (mul3(add3(public, claim), inverse), [ZERO3; 3])
+                for i in 0..3u64 { mask[i] = mul3(add3(simulated[i], hidden[i]), inverse) }
+                for x in [ZERO3, ONE3, [2, 0, 0], [3, 0, 0], r] {
+                    let sent = add3(mask_step(claim, hidden, x), mul3(rho, mask_step(correction, mask, x)))
+                    assert sent == mask_step(public, simulated, x)
+                }
+                private[side] = mask_step(claim, hidden, r)
+            }
+            public = mask_step(public, simulated, r)
+        }
+    }
+}
+
+priv fn chi_row(v: [[u64; 3]; 25], i: u64) -> [u64; 3] {
+    add3(v[i], mul3(add3(ONE3, v[shift(i, 1)]), v[shift(i, 2)]))
+}
+
+test "masked chi and product identity" {
+    let rng = XorShift { state: 7 }
+    for _ in 0..24u64 {
+        let hats = [ZERO3; 25]
+        for i in 0..25u64 { hats[i] = rng.field() }
+        for _ in 0..2u64 {
+            let (b, m) = ([ZERO3; 25], [ZERO3; 25])
+            for i in 0..25u64 {
+                b[i] = rng.field()
+                m[i] = add3(b[i], hats[i])
+            }
+            for i in 0..25u64 {
+                let (j, k) = (shift(i, 1), shift(i, 2))
+                let product = mul3(m[j], m[k])
+                let delta = add3(add3(m[i], mul3(add3(ONE3, hats[j]), m[k])), add3(mul3(hats[k], m[j]), product))
+                let moved = add3(chi_row(hats, i), delta)
+                assert chi_row(b, i) == moved
+                assert chi_row(b, i) != add3(moved, ONE3)
+            }
+        }
+    }
+}
+
+/// A transcript for an arbitrary root, made without a witness. The random packed table supplies both independent parity
+/// slices. The last sumcheck uses masks that satisfy the single public equation.
+priv struct Simulation { tape: Vec<leanvm_verifier.E>, finalizing: bool, rng: XorShift }
+
+impl Channel for Simulation {
+    fn exchange(mut c: Simulation, mut values: [leanvm_verifier.E]) fails { leanvm_verifier.VerifierError } {
+        if values.len() != 64 && !c.finalizing {
+            for i in 0..values.len() { values[i] = leanvm_verifier.E.from_limbs(c.rng.field()) }
+        }
+        for x in values { c.tape.push(x) }
+    }
+    fn public_exchange(mut c: Simulation, mut values: [leanvm_verifier.E]) fails { leanvm_verifier.VerifierError } {
+        for x in values { c.tape.push(x) }
+    }
+    fn finalize(mut c: Simulation, mut t: Tables, weights: [[u64; 3]], target: [u64; 3]) {
+        let (at, sum) = (0u64, target)
+        while is_zero(weights[at]) { at += 1 }
+        for i in 0..weights.len() { sum = add3(sum, mul3(weights[i], t.masks[i])) }
+        let inverse = provide { leanvm_verifier.Trace.Off } { inverse3(weights[at]) }
+        t.masks[at] = add3(t.masks[at], mul3(sum, inverse))
+        c.finalizing = true
+    }
+}
+
+/// A real prover whose masks are chosen so that it sends the messages of `tape`.
+priv struct Fit {
+    tape: Vec<leanvm_verifier.E>
+    at: u64
+    finalizing: bool
+    /// What the last sumcheck sent, minus the tape.
+    difference: Vec<[u64; 3]>
+    /// Whether an earlier pass fixed the masks of the products.
+    ready: bool
+    /// The first free cell of the packed table, and the table of the simulation.
+    free: u64
+    fake: Vec<u64>
+    /// Whether some equations had no solution.
+    failed: bool
+}
+
+/// Reduce the first `places` columns of a matrix over GF(2) whose last column is the right-hand side. Returns the pivots.
+priv fn eliminate_bits(mut rows: Vec<[u64; 9]>, places: u64) -> Vec<u64> {
+    let pivots: Vec<u64> = []
+    for c in 0..places {
+        let n = pivots.len()
+        if n == rows.len() { break }
+        let at = n
+        while at < rows.len() && (rows[at][c / 64] >> (c % 64)) & 1 == 0 { at += 1 }
+        if at == rows.len() { continue }
+        let pivot = rows[at]
+        rows[at] = rows[n]
+        rows[n] = pivot
+        for j in 0..rows.len() {
+            if j != n && (rows[j][c / 64] >> (c % 64)) & 1 == 1 { for k in 0..9u64 { rows[j][k] ^= pivot[k] } }
+        }
+        pivots.push(c)
+    }
+    pivots
+}
+
+/// The same over K, for the first `places` columns.
+priv fn eliminate(mut rows: Vec<Vec<u64>>, places: u64) -> Vec<u64> {
+    let pivots: Vec<u64> = []
+    for c in 0..places {
+        let n = pivots.len()
+        if n == rows.len() { break }
+        let at = n
+        while at < rows.len() && rows[at][c] == 0 { at += 1 }
+        if at == rows.len() { continue }
+        let (found, pivot) = (rows[at].clone(), Vec.filled(rows[at].len(), 0u64))
+        rows[at] = rows[n].clone()
+        let inverse = provide { leanvm_verifier.Trace.Off } { leanvm_verifier.K.new(found[c]).inv().limb() }
+        prover_isa.add_multiple(found, inverse, mut pivot)
+        rows[n] = pivot.clone()
+        for j in 0..rows.len() {
+            let f = rows[j][c]
+            if j != n && f != 0 { prover_isa.add_multiple(pivot, f, mut rows[j]) }
+        }
+        pivots.push(c)
+    }
+    pivots
+}
+
+/// The prover derives g(t) from the running claim, which here belongs to the tape. Give every second difference the
+/// value that it has for the prover's own claim.
+priv fn own_differences(mut d: [[u64; 3]], point: [[u64; 3]]) {
+    let (t, gap): ([u64; 3], [u64; 3]) = ([2, 0, 0], ZERO3)
+    let inverse = provide { leanvm_verifier.Trace.Off } { inverse3(add3(square3(t), t)) }
+    for j in 0..point.len() {
+        let bend = mul3(add3(d[2 * j + 1], d[2 * j]), inverse)
+        d[2 * j + 1] = add3(d[2 * j + 1], mul3(t, gap))
+        let r = point[j]
+        gap = add3(d[2 * j], add3(mul3(r, gap), mul3(add3(square3(r), r), bend)))
+    }
+}
+
+impl Channel for Fit {
+    fn exchange(mut c: Fit, mut values: [leanvm_verifier.E]) fails { leanvm_verifier.VerifierError } {
+        for i in 0..values.len() {
+            let sent = c.tape[c.at + i]
+            if c.finalizing { c.difference.push(add3(values[i].limbs(), sent.limbs())) }
+            values[i] = sent
+        }
+        c.at += values.len()
+    }
+    fn fits(c: Fit) -> bool { true }
+    fn finalize(mut c: Fit, mut t: Tables, weights: [[u64; 3]], target: [u64; 3]) { c.finalizing = true }
+    /// Solve all 64 right-hand sides in parallel. Match the two independent parity slices separately, so the first final
+    /// g(0) agrees as well.
+    fn fit_slices(mut c: Fit, mut t: Tables, kernel: [[u64; 3]]) {
+        // The first 512 padding positions in each parity suffice for indexed admission. Include all cells in the
+        // right-hand side.
+        for h in 0..2u64 {
+            let rows: Vec<[u64; 9]> = Vec.filled(192, [0; 9])
+            for half in 0..kernel.len() / 2 {
+                let k = 2 * half + h
+                let (free, change) = (k >= c.free && k < c.free + 1024, t.packed[k] ^ c.fake[k])
+                for j in 0..3u64 {
+                    let bits = kernel[k][j]
+                    while bits != 0 {
+                        let row = 64 * j + bits.trailing_zeros()
+                        bits &= bits - 1
+                        if free { rows[row][(k - c.free) / 128] |= 1u64 << (k / 2 % 64) }
+                        rows[row][8] ^= change
+                    }
+                }
+            }
+            let pivots = eliminate_bits(mut rows, 512)
+            if pivots.len() != 192 {
+                c.failed = true
+                return
+            }
+            for i in 0..192u64 { t.packed[c.free + 2 * pivots[i] + h] ^= rows[i][8] }
+        }
+    }
+    fn fit_blinds(mut c: Fit, mut t: Tables, levels: Levels, point: [[u64; 3]]) {
+        if !c.ready { return }
+        own_differences(mut c.difference, point)
+        let (size, places, columns) = (t.masks.len() / 2, 6 * (point.len() - 1), Vec.with_capacity<Vec<u64>>(192))
+        for j in 0..192u64 {
+            let block = if levels.half { 1u64 << (j % 3) } else { 1 + j % 3 }
+            columns.push(blind_column((((j * 997 % size << levels.selectors) + block) << 1) + 1, levels, point))
+        }
+        let rows = Vec.with_capacity<Vec<u64>>(places)
+        for i in 0..places {
+            let row = Vec.with_capacity<u64>(193)
+            for j in 0..192u64 { row.push(columns[j][i]) }
+            row.push(c.difference[1 + i / 3][i % 3])
+            rows.push(move row)
+        }
+        let pivots = eliminate(mut rows, 192)
+        if pivots.len() != places || !is_zero(c.difference[0]) {
+            c.failed = true
+            return
+        }
+        for i in 0..places { t.masks[size + pivots[i] * 997 % size][pivots[i] % 3] ^= rows[i][192] }
+    }
+}
+
+/// What a batch has to satisfy.
+priv enum Relation<R> {
+    Membership(Statement)
+    Circuit(Blueprint, Vec<u64>)
+    Indexed(BlueprintKey<R>, Vec<u64>)
+}
+
+priv fn Relation.run<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy, C: Channel,
+>(
+    relation: Relation<R>, root: R, move io: C, move tables: Tables,
+) -> Reduction<C, R> needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    match relation {
+        .Membership(s) => reduce<H, S, R, C>(s, root, move io, move tables)?
+        .Circuit(bp, public) => reduce_circuit<H, S, R, C>(bp, public, root, move io, move tables)?
+        .Indexed(key, public) => {
+            let out = reduce_indexed<H, S, R, C>(key.vk, public, root, move io, move tables, key.program, key.words)?
+            Reduction { claim: move out.masked, io: move out.io, tables: move out.tables }
+        }
+    }
+}
+
+/// Simulate a transcript, then find masks with which the prover of `batch` sends exactly the same one.
+priv fn reconstruct<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy + std.Eq,
+>(
+    relation: Relation<R>, move batch: KeccakBatch,
+) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, std.test.Asserts,
+} fails { leanvm_verifier.VerifierError, Missing } {
+    let (root, rng, count) = (leanvm_verifier.Duplex.leaf<S>([1; 64]), XorShift { state: 77 }, batch.table.len())
+    let stride = lane_stride(count)
+    let (len, width) = (packed_len(stride), if stride >= 256 { 30u64 } else { 32 })
+    let size = len / (if half_share(log2(len)) { 8 } else { 2 })
+    let fake = Vec.with_capacity<u64>(len)
+    for _ in 0..len { fake.push(rng.word()) }
+    // No witness: a batch of zero inputs only sets the number of permutations. All of its values are overwritten.
+    let .Some(none) = KeccakBatch.trace(Vec.filled(count, [0u64; 25])) else { fail Missing.Value }
+    let masks = rng.point(2 * size)
+    let simulated = relation.run<H, S, R, Simulation>(
+        root, Simulation { tape: [], finalizing: false, rng }, Tables { masks: move masks, packed: fake.clone(), batch: move none })?
+    let (claim, tape) = (move simulated.claim, move simulated.io.tape)
+
+    let packed: Vec<u64> = Vec.filled(len, 0)
+    for l in 0..width { for j in 0..count { packed[stride * l + j] = batch.table[j][l] } }
+    let tables = Tables { masks: Vec.filled(2 * size, ZERO3), packed: move packed, batch: move batch }
+    // The dummy projections are fixed after the product coins. Recompute their earlier round masks with the same
+    // simulated tape.
+    for pass in 0..2u64 {
+        let io = Fit {
+            tape: tape.clone(), at: 0, finalizing: false, difference: [], ready: pass == 1, free: width * stride, fake: fake.clone(),
+            failed: false,
+        }
+        let out = relation.run<H, S, R, Fit>(root, move io, move tables)?
+        assert !out.io.failed
+        assert out.claim == claim
+        assert out.io.at == tape.len()
+        tables = move out.tables
+    }
+    let real = relation.run<H, S, R, Sender>(root, Sender { stream: [] }, move tables)?
+    assert real.claim == claim
+    assert real.io.stream == tape
+    let read = relation.run<H, S, R, Reader>(root, Reader { stream: move tape, at: 0 }, Tables.none())?
+    assert read.claim == claim
+}
+
+test "a simulated tape reconstructs a real prover" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } {
+        for depth in [0u64, 4, 32] {
+            for mode in [KeccakMode.Keccak256, .Shake256_320] {
+                let w = sample_secret(depth)
+                let .Some(s) = GkrKeccakMembership.statement(mode, w) else { fail Missing.Value }
+                reconstruct<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+                    Relation.Membership(s), membership_batch(s, w)?)?
+                reconstruct<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(Relation.Membership(s), membership_batch(s, w)?)?
+            }
+        }
+    }
+}
+
+priv fn circuit_trace(bp: Blueprint, inputs: Inputs, public: [u64]) -> KeccakBatch needs { std.tasks.Tasks } fails { Missing } {
+    let .Some(batch) = circuit_batch(bp, inputs, public) else { fail Missing.Value }
+    move batch
+}
+
+test "reconstruct depth 32 blueprints" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } {
+        for spend in [false, true] {
+            let x = example(spend, 32, .Keccak256, [60, 37, 3])?
+            let batch = circuit_trace(x.bp, x.inputs, x.public)?
+            reconstruct<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+                Relation.Circuit(move x.bp, move x.public), move batch)?
+        }
+    }
+}
+
+test "reconstruct an indexed circuit" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        let x = example(true, 32, .Keccak256, [60, 37, 3])?
+        let batch = circuit_trace(x.bp, x.inputs, x.public)?
+        let key = Blueprint.preprocess<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(move x.bp)?
+        reconstruct<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+            Relation.Indexed(move key, move x.public), move batch)?
+    }
+}
+
+/// A chain of hashes that fills a table of `size` permutations.
+priv fn reconstruct_large<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    size: u64, indexed: bool,
+) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, std.test.Asserts,
+} fails { leanvm_verifier.VerifierError, Missing, BuildError } {
+    let c = CircuitBuilder.new()
+    let word = c.private_word64()
+    for _ in 0..=size / 2 { word = c.keccak256([word])[0] }
+    let bp = c.compile()?
+    assert bp.batch == size
+    assert bp.committed_n() == log2(size) + (if size == 256 { 9 } else { 8 })
+    let batch = circuit_trace(bp, inputs_of([42], []), [])?
+    if indexed {
+        let key = Blueprint.preprocess<H, S, R>(move bp)?
+        reconstruct<H, S, R>(Relation.Indexed(move key, []), move batch)?
+    } else {
+        reconstruct<H, S, R>(Relation.Circuit(move bp, []), move batch)?
+    }
+}
+
+test "reconstruct large blueprints" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        for size in [256u64, 1024] {
+            reconstruct_large<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(size, false)?
+            reconstruct_large<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(size, true)?
+            reconstruct_large<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(size, false)?
+        }
+    }
+}
+
+test "reconstruct an indexed half share" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        reconstruct_large<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(2048, true)?
+    }
+}
+
+pub fn XorShift.elements(mut r: XorShift, n: u64) -> Vec<leanvm_verifier.E> { leanvm_verifier.lifted(r.point(n)) }
+
+test "the ring switch hides both parity slices" { provide { leanvm_verifier.Trace.Off } { check_slices() } }
+
+priv fn check_slices() needs { leanvm_verifier.Trace, std.test.Asserts } {
+    let rng = XorShift { state: 39 }
+    for batch in [64u64, 256, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+        let (log, free) = (log2(packed_len(batch)), batch * (if batch >= 256 { 30 } else { 32 }))
+        let point = rng.elements(log)
+        for admitted in [true, false] {
+            if !admitted { point[log - 1] = zero() }
+            let eq = leanvm_verifier.eq_kernel(point)
+            for h in 0..2u64 {
+                let slice: Vec<leanvm_verifier.E> = []
+                for i in 0..std.num.min(512, (eq.len() - free) / 2) { slice.push(eq[free + h + 2 * i]) }
+                assert leanvm_verifier.full_rank(slice) == admitted
+            }
+        }
+    }
+}
+
+/// The dimension of the span.
+priv fn rank(vectors: [Vec<u64>]) -> u64 needs { leanvm_verifier.Trace } {
+    let e = Echelon.new(vectors[0].len())
+    for v in vectors { let _ = e.extend(v.clone()) }
+    e.rank
+}
+
+priv fn push_elements(mut out: Vec<u64>, values: [[u64; 3]]) { for v in values { for x in v { out.push(x) } } }
+
+/// The six coins of the lane rounds of a real opening keep the random lanes independent.
+priv fn check_lanes<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    mode: KeccakMode, depth: u64,
+) needs {
+    std.tasks.Tasks, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.test.Asserts,
+} fails { leanvm_verifier.VerifierError, Missing } {
+    let w = sample_secret(depth)
+    let .Some(s) = GkrKeccakMembership.statement(mode, w) else { fail Missing.Value }
+    let proof = build<H, S, R>(s, membership_batch(s, w)?, [(depth + 1).to_u8(); 32])?
+    let claim = reduce<H, S, R, Reader>(s, proof.root, Reader { stream: proof.stream.clone(), at: 0 }, Tables.none())?.claim
+    let coins = lane_coins<H, S, R>(claim, proof.opening)?
+    for c in coins { assert c != zero() }
+    let lane = claim.point[10..]
+    assert lane[0] == zero()
+    let odd: Vec<Vec<u64>> = []
+    for i in 0..32u64 {
+        let (v, row): ([[u64; 3]; 13], Vec<u64>) = (lane_column(2 * i + 1, leanvm_verifier.limbs_of(lane), leanvm_verifier.limbs_of(coins)), [])
+        for j in 1..=6u64 { push_elements(mut row, [v[2 * j]]) }
+        odd.push(move row)
+    }
+    assert rank(odd) == 18
+    assert lane_guard(lane, coins)
+    assert !lane_guard(lane, [one(); 6])
+    coins[5] = zero()
+    assert !lane_guard(lane, coins)
+}
+
+test "odd lanes have full rank in a combined opening" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        for depth in [0u64, 4, 32] {
+            for mode in [KeccakMode.Keccak256, .Shake256_320] {
+                check_lanes<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mode, depth)?
+                check_lanes<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(mode, depth)?
+            }
+        }
+    }
+}
+
+/// The code words of all unit vectors on the second coset.
+priv fn encoded_units(rows: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let out: Vec<u64> = Vec.filled(rows * rows, 0)
+    for i in 0..rows { out[(rows + 1) * i] = 1 }
+    leanvm_verifier.encode_rows(mut out, rows, log2(rows), 1)
+    out
+}
+
+test "a small opening leaks only its claim" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } { check_small_view() }
+}
+
+priv fn check_small_view() needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } {
+    let rng = XorShift { state: 9 }
+    let (p, coins) = (rng.point(11), rng.point(6))
+    p[4] = ONE3
+    p[5] = ZERO3
+    let (rows, lanes, encoded) = (kernel(p[..5]), kernel(p[5..]), encoded_units(32))
+    let (masks, all): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ([], [])
+    for k in 0..2048u64 {
+        let (l, i) = (k / 32, k % 32)
+        let (v, view_) = (lane_column(l, p[5..], coins), Vec.filled(128 + 32 * 3, 0u64))
+        for j in 0..2u64 { view_[j * 64 + l] = encoded[32 * (if j == 0 { 3u64 } else { 19u64 }) + i] }
+        for j in 0..3u64 { view_[128 + 3 * i + j] = v[12][j] }
+        for j in 0..12u64 { push_elements(mut view_, [mul3(v[j], rows[i])]) }
+        push_elements(mut view_, [mul3(lanes[l], rows[i])])
+        if k / 16 % 4 != 1 { masks.push(view_.clone()) }
+        all.push(move view_)
+    }
+    // One E claim, zero additional K dimensions.
+    assert rank(all) - rank(masks) == 3
+}
+
+test "a paired opening leaks only the original claim" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } {
+        for seed in [28u64, 53, 91] { check_paired_view(seed) }
+    }
+}
+
+/// Fix the public table, gamma, eta, the queries and the six coins. Subtract the known public contribution. The
+/// remaining view is a K-linear map of the pads and the entire private quadrant (W, M, Z).
+priv fn check_paired_view(seed: u64) needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } {
+    let (n, free, rows) = (10u64, 8u64, 16u64)
+    let (rng, basis) = (XorShift { state: seed }, encoded_units(rows))
+    let p = rng.point(n)
+    p[n - 7] = ONE3
+    p[n - 6] = ZERO3
+    let (coins, eta) = (rng.point(6), rng.field())
+    // At the boundary, with a repeated position, and without rows left for corrections.
+    let positions: [Vec<u64>; 3] = [[1, 11, 5, 8, 3], [1, 11, 5, 8, 1], [1, 11, 5, 8, 3, 14, 6, 9]]
+    for two in [false, true] {
+        let q = rng.point(n)
+        q[n - 7] = ZERO3
+        if !two { q[n - 6] = ZERO3 }
+        let (a, b) = (kernel(p[..n - 6]), kernel(q[..n - 6]))
+        let (u, v) = (kernel(p[n - 6..]), kernel(q[n - 6..]))
+        for at in positions {
+            let queries: Vec<u64> = []
+            for pos in at { queries.push(rows + pos) }
+            let admitted = queries.len() + 3 <= free
+            assert pad_rank(leanvm_verifier.lifted(q[..n - 7]), queries) == admitted
+            let (prefix, pads, all): (u64, Vec<Vec<u64>>, Vec<Vec<u64>>) = (64 * queries.len(), [], [])
+            for k in 0..1u64 << n {
+                let (l, i) = (k / rows, k % rows)
+                let (left, right) = (lane_column(l, p[n - 6..], coins), lane_column(l, q[n - 6..], coins))
+                let view_ = Vec.filled(prefix + rows * 3, 0u64)
+                for j in 0..at.len() { view_[j * 64 + l] = basis[rows * at[j] + i] }
+                for j in 0..3u64 { view_[prefix + 3 * i + j] = left[12][j] }
+                let cross = mul3(v[l], b[i])
+                if k / free % 4 == 1 { assert is_zero(cross) }
+                for j in 0..12u64 { push_elements(mut view_, [add3(mul3(left[j], a[i]), mul3(eta, mul3(right[j], b[i])))]) }
+                push_elements(mut view_, [mul3(u[l], a[i]), cross])
+                if k / free % 4 != 1 { pads.push(view_.clone()) }
+                all.push(move view_)
+            }
+            let extra = rank(all) - rank(pads)
+            if admitted { assert extra == 3 } else { assert extra > 3 }
+        }
+    }
+    assert !pad_rank([zero(); 4], [35, 51])
+    assert !pad_rank([one(); 4], [0; 14])
+}
+
+test "pad corrections vanish on the actual domain" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off } { check_pads() }
+}
+
+/// Smallest free block, all three query counts, repeated positions and multiple cosets. Compare the guard to the real
+/// WHIR encoder.
+priv fn check_pads() needs { std.tasks.Tasks, leanvm_verifier.Trace, std.test.Asserts } {
+    let rng = XorShift { state: 88 }
+    let point = rng.elements(9)
+    for case in [[130u64, 4], [176, 2], [345, 1]] {
+        let (size, queries): (u64, Vec<u64>) = (1024u64 << case[1], [])
+        for i in 0..case[0] { queries.push((i * 997 + 19) % size) }
+        queries[1] = queries[0]
+        assert pad_rank(point, queries)
+        let (message, polys) = (Vec.filled(size * 8, 0u64), pad_polynomials(9, queries))
+        for j in 0..3u64 { for i in 0..polys[j].len() { message[8 * i + j] = polys[j][i] } }
+        leanvm_verifier.encode_rows(mut message, 8, 10, 0)
+        for q in queries { for j in 0..3u64 { assert message[q * 8 + j] == 0 } }
+        let used = 0u64
+        for v in message { used |= v }
+        assert used != 0
+    }
+}
+
+test "the first encoded block changes with the seed" {
+    provide { std.tasks.PoolTasks } { check_first_block() }
+}
+
+/// Encode the difference of two masked tables. Checking all rows covers every query set.
+priv fn check_first_block() needs { std.tasks.Tasks, std.test.Asserts } {
+    for case in [[14u64, 2], [14, 4], [15, 2], [15, 4]] {
+        let (m, rate) = (case[0], case[1])
+        let (count, data) = (1u64 << (m - 4), Vec.filled(1u64 << m, 0u64))
+        let (a, b) = (masked(data, ChaCha12.new([5; 32]), 0), masked(data, ChaCha12.new([8; 32]), 0))
+        let delta = Vec.filled(64 * count, 0u64)
+        for i in 0..count { for j in 0..64u64 { delta[64 * i + j] = a[j * count + i] ^ b[j * count + i] } }
+        for coset in 0..1u64 << rate {
+            let rows = delta.clone()
+            leanvm_verifier.encode_rows(mut rows, 64, m - 4, coset)
+            for i in 0..count { for j in 0..9u64 { assert rows[64 * i + j] != 0 } }
+        }
+    }
+}

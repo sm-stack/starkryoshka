@@ -1,0 +1,586 @@
+/// The sumcheck over the equations between the cells of a table, which are transposed into weights of the cells.
+///
+/// A cell is a word: lane `l` of slot `j`. The sum runs over bit positions `b` and slots, and its terms are
+///
+///     z_b (linear_jl v + bitness_jl (v^2 + v) + gate_jp v v')
+///
+/// for the bits `v` of a cell, with the kernel `z` of a random bit position. A patch moves bits: it weighs bit `src + i`
+/// by `z_(dst + i)`. Once the bits are folded, the bitness of a slot has only two columns left: with a tensor `slots`
+/// and weights `lanes` it is `slots_j (s_j^2 + u_j)`, where `s` is the sum of `sqrt(lanes_l) v_l` and `u` that of
+/// `lanes_l v_l`.
+namespace gkr_keccak
+
+/// A weight on shifted bits of a cell, for a shape `[src, dst, len]`. Length zero stands for bit `src` at all positions.
+@derive(Copy)
+priv struct Patch { slot: u64, lane: u64, shape: u64, weight: [u64; 3] }
+
+/// A weight on the product of two lanes, which `pair` names.
+@derive(Copy)
+priv struct Gate { slot: u64, pair: u64, weight: [u64; 3] }
+
+/// The transposed equations. Lanes of the table come one after the other in `linear`.
+priv struct Wires {
+    slots: Vec<[u64; 3]>
+    lanes: [[u64; 3]; 32]
+    linear: Vec<[u64; 3]>
+    patches: Vec<Patch>
+    shapes: Vec<[u64; 3]>
+    /// The shapes' numbers.
+    index: Map<u64, u64>
+    gates: Vec<Gate>
+    pairs: Vec<[u64; 2]>
+}
+
+/// No equations over `count` slots.
+pub fn Wires.new(count: u64) -> Wires {
+    Wires {
+        slots: Vec.filled(count, ZERO3), lanes: [ZERO3; 32], linear: Vec.filled(32 * count, ZERO3), patches: [], shapes: [],
+        index: Map.new(), gates: [], pairs: [],
+    }
+}
+
+/// Weigh shifted bits of a cell.
+pub fn Wires.patch(mut w: Wires, slot: u64, lane: u64, shape: [u64; 3], weight: [u64; 3]) {
+    let key = (shape[0] * 65 + shape[1]) * 65 + shape[2]
+    let id = w.index.get(key) ?? NOWHERE
+    if id == NOWHERE {
+        id = w.shapes.len()
+        w.shapes.push(shape)
+        w.index.insert(key, id)
+    }
+    w.patches.push(Patch { slot, lane, shape: id, weight })
+}
+
+/// Add to the weight of a cell.
+@inline(always)
+pub fn Wires.add(mut w: Wires, slot: u64, lane: u64, weight: [u64; 3]) {
+    let at = lane * w.slots.len() + slot
+    w.linear[at] = add3(w.linear[at], weight)
+}
+
+/// The weight that a shape gives a cell at a folded bit position.
+priv fn shape_value(shape: [u64; 3], eq: [[u64; 3]], z: [[u64; 3]]) -> [u64; 3] {
+    if shape[2] == 0 { return eq[shape[0]] }
+    inner(eq[shape[0]..shape[0] + shape[2]], z[shape[1]..shape[1] + shape[2]])
+}
+
+/// The weights of the lanes at a point: linear ones, then those of the bitness squares, then one per pair.
+priv struct Coefficients { linear: [[u64; 3]; 32], squares: [[u64; 3]; 32], gates: Vec<[u64; 3]> }
+
+/// The prover of the wiring sumcheck.
+priv struct Wiring {
+    wires: Wires
+    /// The kernel of the bit position, followed by the other weights that shapes refer to.
+    z: Vec<[u64; 3]>
+    // While the bits are folded: z itself, weighted sums of the cells at every position, and those of their squares.
+    bits: Vec<[u64; 3]>
+    values: Vec<[u64; 3]>
+    squares: Vec<[u64; 3]>
+    quadratic: Vec<[u64; 3]>
+    /// The patches, by the position of their weight and of the bit.
+    bilinear: Vec<[u64; 3]>
+    operands: Vec<[u64; 2]>
+    // Afterwards: the cells and their weights lane by lane, and columns over the slots.
+    cells: Vec<[u64; 3]>
+    weights: Vec<[u64; 3]>
+    slots: Vec<[u64; 3]>
+    sums: Vec<[u64; 3]>
+    roots: Vec<[u64; 3]>
+    gates: Vec<Vec<[u64; 3]>>
+}
+
+/// Slots per task.
+const SLOTS: u64 = 256
+/// Gates per task.
+const GATES: u64 = 1024
+
+pub fn Wiring.new(t: Tables, move wires: Wires, move z: Vec<[u64; 3]>) -> Wiring needs { std.tasks.Tasks } {
+    let (count, w) = (wires.slots.len(), move wires)
+    // The sums of squares, and those of the linear terms. Bits are equal to their squares, so bitness adds nothing to
+    // the values at bit positions.
+    let parts: Vec<[[[u64; 3]; 64]; 2]> = Vec.filled(32, [[ZERO3; 64]; 2])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { l, mut out =>
+        if l >= table_width(count) { return }
+        let words = t.lane(l)
+        if !is_zero(w.lanes[l]) {
+            let sums = bit_sums(words, w.slots)
+            for b in 0..64u64 { out[0][0][b] = mul3(sums[b], w.lanes[l]) }
+        }
+        let (buckets, linear) = (Buckets.new(), w.linear[l * count..(l + 1) * count])
+        for j in 0..count { if words[j] != 0 && !is_zero(linear[j]) { buckets.add(words[j], Split.of(linear[j])) } }
+        out[0][1] = buckets.bits()
+    }
+    let (squares, values): (Vec<[u64; 3]>, Vec<[u64; 3]>) = (Vec.filled(64, ZERO3), Vec.filled(64, ZERO3))
+    for p in parts {
+        for b in 0..64u64 {
+            squares[b] = add3(squares[b], p[0][b])
+            values[b] = add3(values[b], p[1][b])
+        }
+    }
+    let operands = Vec.with_capacity<[u64; 2]>(w.gates.len())
+    for g in w.gates { operands.push([t.lane(w.pairs[g.pair][0])[g.slot], t.lane(w.pairs[g.pair][1])[g.slot]]) }
+    let products = Buckets.new()
+    for i in 0..operands.len() { products.add(operands[i][0] & operands[i][1], Split.of(w.gates[i].weight)) }
+    let extra = products.bits()
+    for b in 0..64u64 { values[b] = add3(values[b], extra[b]) }
+    let bilinear = patch_table(t, w, z)
+    Wiring {
+        wires: move w, bits: z[..64].to_vec(), z: move z, values: move values, squares: move squares, quadratic: []
+        bilinear: move bilinear, operands: move operands, cells: [], weights: [], slots: [], sums: [], roots: [], gates: [],
+    }
+}
+
+/// For every position of a weight and every bit, the sum over the patches.
+priv fn patch_table(t: Tables, w: Wires, z: [[u64; 3]]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let groups: Vec<Vec<u64>> = Vec.filled(w.shapes.len(), [])
+    for i in 0..w.patches.len() { groups[w.patches[i].shape].push(i) }
+    let sums: Vec<[[u64; 3]; 64]> = Vec.filled(w.shapes.len(), [ZERO3; 64])
+    let groups_ = groups[..]
+    std.tasks.par_for_chunks_mut(mut sums, 1) { s, mut out =>
+        let buckets = Buckets.new()
+        for i in groups_[s] {
+            let p = w.patches[i]
+            buckets.add(t.lane(p.lane)[p.slot], Split.of(p.weight))
+        }
+        out[0] = buckets.bits()
+    }
+    let table: Vec<[u64; 3]> = Vec.filled(64 * 64, ZERO3)
+    for s in 0..w.shapes.len() {
+        let shape = w.shapes[s]
+        for i in 0..std.num.max(shape[2], 1) {
+            let (scale, at) = (if shape[2] == 0 { ONE3 } else { z[shape[1] + i] }, 64 * (shape[0] + i))
+            prover_isa.add_scaled(sums[s], prover_isa.Factor.new(scale), mut table[at..at + 64])
+        }
+    }
+    table
+}
+
+/// Fold the bit sums by a challenge.
+priv fn Wiring.fold_bits(mut w: Wiring, r: [u64; 3]) {
+    let s = add3(r, ONE3)
+    let (ss, rs, rr, n) = (square3(s), mul3(r, s), square3(r), w.bits.len() / 2)
+    for i in 0..n {
+        let (a, b) = (w.values[2 * i], w.values[2 * i + 1])
+        w.values[i] = add3(add3(a, mul3(r, add3(a, b))), mul3(rs, w.quadratic[i]))
+        w.bits[i] = add3(w.bits[2 * i], mul3(r, add3(w.bits[2 * i], w.bits[2 * i + 1])))
+        w.squares[i] = add3(mul3(ss, w.squares[2 * i]), mul3(rr, w.squares[2 * i + 1]))
+    }
+    for k in 0..n {
+        for i in 0..n {
+            let at = 4 * n * k + 2 * i
+            let cross = add3(w.bilinear[at + 1], w.bilinear[at + 2 * n])
+            let ends = add3(mul3(ss, w.bilinear[at]), mul3(rr, w.bilinear[at + 2 * n + 1]))
+            w.bilinear[k * n + i] = add3(ends, mul3(rs, cross))
+        }
+    }
+    w.values.truncate(n)
+    w.bits.truncate(n)
+    w.squares.truncate(n)
+    w.bilinear.truncate(n * n)
+}
+
+/// The products of the differences of neighbours, for the gates and the squares.
+priv fn Wiring.differences(w: Wiring, point: [leanvm_verifier.E]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let (width, round) = (w.bits.len() / 2, point.len())
+    let parts: Vec<[[u64; 3]; 32]> = Vec.filled((w.operands.len() + GATES - 1) / GATES, [ZERO3; 32])
+    let lut = Subsets.new(kernel(leanvm_verifier.limbs_of(point)))
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut out =>
+        let (from, to) = (k * GATES, std.num.min((k + 1) * GATES, w.operands.len()))
+        out[0] = gate_differences(w.operands[from..to], w.wires.gates[from..to], lut, round)
+    }
+    let out: Vec<[u64; 3]> = Vec.filled(width, ZERO3)
+    for i in 0..width {
+        out[i] = add3(w.squares[2 * i], w.squares[2 * i + 1])
+        for p in parts { out[i] = add3(out[i], p[i]) }
+    }
+    out
+}
+
+/// A pair of bits sets to bins first, so that few field products depend on the number of gates.
+priv fn gate_differences(operands: [[u64; 2]], gates: [Gate], lut: Subsets, round: u64) -> [[u64; 3]; 32] {
+    let (d, out) = (1u64 << round, [ZERO3; 32])
+    if round == 0 {
+        let buckets = Buckets.new()
+        for i in 0..operands.len() {
+            let (x, y) = (operands[i][0], operands[i][1])
+            buckets.add((x ^ (x >> 1)) & (y ^ (y >> 1)), Split.of(gates[i].weight))
+        }
+        let sums = buckets.bits()
+        for z in 0..32u64 { out[z] = sums[2 * z] }
+        return out
+    }
+    let mask = (1u64 << d) - 1
+    if round > 2 {
+        for z in 0..32 / d {
+            let sum = prover_isa.Wide.default()
+            for i in 0..operands.len() {
+                let (x, y) = (operands[i][0], operands[i][1])
+                let a = lut.low_half(((x ^ (x >> d)) >> (2 * d * z)) & mask)
+                let b = lut.low_half(((y ^ (y >> d)) >> (2 * d * z)) & mask)
+                sum = sum.xor(prover_isa.Wide.product(gates[i].weight, mul3(a, b)))
+            }
+            out[z] = sum.reduce()
+        }
+        return out
+    }
+    for z in 0..32 / d {
+        let bins = [Split.zero(); 256]
+        for i in 0..operands.len() {
+            let (x, y) = (operands[i][0], operands[i][1])
+            let (a, b) = (((x ^ (x >> d)) >> (2 * d * z)) & mask, ((y ^ (y >> d)) >> (2 * d * z)) & mask)
+            bins[(a | (b << d)) & 255] = bins[(a | (b << d)) & 255].xor(Split.of(gates[i].weight))
+        }
+        let sum = prover_isa.Wide.default()
+        for b in 1..=mask {
+            let row = prover_isa.Wide.default()
+            for a in 1..=mask { row = row.xor(prover_isa.Wide.product(lut.low_half(a), bins[(a | (b << d)) & 255].get())) }
+            sum = sum.xor(prover_isa.Wide.product(lut.low_half(b), row.reduce()))
+        }
+        out[z] = sum.reduce()
+    }
+    out
+}
+
+/// Coefficients of the round after the challenges `point`, the linear one left out.
+pub fn Wiring.round(mut w: Wiring, t: Tables, point: [leanvm_verifier.E]) -> [[u64; 3]; 3] needs { std.tasks.Tasks } {
+    let i = point.len()
+    if i >= 6 {
+        if i == 6 {
+            w.expand(t, point)
+        } else {
+            w.fold_slots(point[i - 1].limbs())
+        }
+        return w.slot_round()
+    }
+    if i > 0 { w.fold_bits(point[i - 1].limbs()) }
+    w.quadratic = w.differences(point)
+    let n = w.bits.len()
+    let (c0, c2, c3) = (prover_isa.Wide.default(), prover_isa.Wide.default(), prover_isa.Wide.default())
+    // (1 + X)^2 ends[0] + X (1 + X) cross + X^2 ends[1] for the patches.
+    let (ends, cross) = ([ZERO3; 2], ZERO3)
+    for z in 0..n / 2 {
+        let (a, b, q) = (w.values[2 * z], w.values[2 * z + 1], w.quadratic[z])
+        let (k, d) = (w.bits[2 * z], add3(w.bits[2 * z], w.bits[2 * z + 1]))
+        c0 = c0.xor(prover_isa.Wide.product(k, a))
+        c2 = c2.xor(prover_isa.Wide.product(k, q)).xor(prover_isa.Wide.product(d, add3(add3(a, b), q)))
+        c3 = c3.xor(prover_isa.Wide.product(d, q))
+        let at = 2 * z * n + 2 * z
+        ends[0] = add3(ends[0], w.bilinear[at])
+        ends[1] = add3(ends[1], w.bilinear[at + n + 1])
+        cross = add3(cross, add3(w.bilinear[at + 1], w.bilinear[at + n]))
+    }
+    [add3(c0.reduce(), ends[0]), add3(add3(c2.reduce(), cross), add3(ends[0], ends[1])), c3.reduce()]
+}
+
+/// The bits are folded: evaluate all cells and their weights.
+priv fn Wiring.expand(mut w: Wiring, t: Tables, point: [leanvm_verifier.E]) needs { std.tasks.Tasks } {
+    let (count, eq) = (w.wires.slots.len(), kernel(leanvm_verifier.limbs_of(point)))
+    let (factor, lut) = (inner(eq, w.z), Subsets.new(eq))
+    let (cells, weights): (Vec<[u64; 3]>, Vec<[u64; 3]>) = (Vec.filled(32 * count, ZERO3), Vec.filled(32 * count, ZERO3))
+    std.tasks.par_for_chunks_mut(mut cells, count) { l, mut out =>
+        // The last lanes of a large table are random, and no equation reads them.
+        if l >= table_width(count) { return }
+        let words = t.lane(l)
+        for j in 0..count { out[j] = lut.eval(words[j]) }
+    }
+    let (linear, scale) = (w.wires.linear[..], prover_isa.Factor.new(factor))
+    std.tasks.par_for_chunks_mut(mut weights, count) { l, mut out =>
+        prover_isa.add_scaled(linear[l * count..(l + 1) * count], scale, mut out)
+    }
+    let shapes = Vec.with_capacity<[u64; 3]>(w.wires.shapes.len())
+    for s in w.wires.shapes { shapes.push(shape_value(s, eq, w.z)) }
+    for p in w.wires.patches {
+        let at = p.lane * count + p.slot
+        weights[at] = add3(weights[at], mul3(p.weight, shapes[p.shape]))
+    }
+    w.gates = Vec.filled(w.wires.pairs.len(), [])
+    for g in w.wires.gates {
+        if w.gates[g.pair].len() == 0 { w.gates[g.pair] = Vec.filled(count, ZERO3) }
+        w.gates[g.pair][g.slot] = add3(w.gates[g.pair][g.slot], mul3(g.weight, factor))
+    }
+    w.slots = Vec.with_capacity(count)
+    for v in w.wires.slots { w.slots.push(mul3(v, factor)) }
+    // Both columns in one vector.
+    let (columns, lanes, roots): (Vec<[[u64; 3]; 2]>, [[u64; 3]], Vec<[u64; 3]>) =
+        (Vec.filled(count, [ZERO3; 2]), w.wires.lanes[..], [])
+    for v in lanes { roots.push(sqrt3(v)) }
+    let (cells_, roots_) = (cells[..], roots[..])
+    std.tasks.par_for_chunks_mut(mut columns, SLOTS) { k, mut out =>
+        for i in 0..out.len() {
+            let sum = prover_isa.WidePair.zero()
+            for l in 0..32u64 {
+                let v = cells_[l * count + k * SLOTS + i]
+                sum = sum.xor(prover_isa.WidePair.product(prover_isa.Pair.of(v, v), prover_isa.Pair.of(lanes[l], roots_[l])))
+            }
+            let (a, b) = sum.reduce().get()
+            out[i] = [a, b]
+        }
+    }
+    w.sums = Vec.with_capacity(count)
+    w.roots = Vec.with_capacity(count)
+    for c in columns {
+        w.sums.push(c[0])
+        w.roots.push(c[1])
+    }
+    w.cells = move cells
+    w.weights = move weights
+}
+
+priv fn Wiring.fold_slots(mut w: Wiring, r: [u64; 3]) needs { std.tasks.Tasks } {
+    w.cells = leanvm_verifier.fold(w.cells, r)
+    w.weights = leanvm_verifier.fold(w.weights, r)
+    w.slots = leanvm_verifier.fold(w.slots, r)
+    w.sums = leanvm_verifier.fold(w.sums, r)
+    w.roots = leanvm_verifier.fold(w.roots, r)
+    for i in 0..w.gates.len() { if w.gates[i].len() > 0 { w.gates[i] = leanvm_verifier.fold(w.gates[i], r) } }
+}
+
+priv fn Wiring.slot_round(w: Wiring) -> [[u64; 3]; 3] needs { std.tasks.Tasks } {
+    let pairs = w.slots.len() / 2
+    let linear = leanvm_verifier.messages(w.cells, w.weights)
+    let parts: Vec<[[u64; 3]; 3]> = Vec.filled((pairs + SLOTS - 1) / SLOTS, [ZERO3; 3])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut out =>
+        out[0] = w.slot_part(k * SLOTS, std.num.min((k + 1) * SLOTS, pairs))
+    }
+    let sums = [linear[0], linear[1], ZERO3]
+    for p in parts { for i in 0..3u64 { sums[i] = add3(sums[i], p[i]) } }
+    sums
+}
+
+/// Bitness and gates at some pairs of slots.
+priv fn Wiring.slot_part(w: Wiring, from: u64, to: u64) -> [[u64; 3]; 3] {
+    let (c0, c2, c3) = (prover_isa.Wide.default(), prover_isa.Wide.default(), prover_isa.Wide.default())
+    for i in from..to {
+        // (a + d X) (s^2 + u + du X + ds^2 X^2)
+        let (a, d) = (w.slots[2 * i], add3(w.slots[2 * i], w.slots[2 * i + 1]))
+        let q = square3(add3(w.roots[2 * i], w.roots[2 * i + 1]))
+        c0 = c0.xor(prover_isa.Wide.product(a, add3(square3(w.roots[2 * i]), w.sums[2 * i])))
+        c3 = c3.xor(prover_isa.Wide.product(d, q))
+        let slope = add3(add3(w.sums[2 * i], w.sums[2 * i + 1]), q)
+        // The sum of squares at both ends is the leading coefficient.
+        c2 = c2.xor(prover_isa.Wide.product(a, q)).xor(prover_isa.Wide.product(d, add3(slope, q)))
+    }
+    let count = w.slots.len()
+    for p in 0..w.gates.len() {
+        if w.gates[p].len() == 0 { continue }
+        let (g, pair) = (w.gates[p][..], w.wires.pairs[p])
+        let (x, y) = (w.cells[pair[0] * count..(pair[0] + 1) * count], w.cells[pair[1] * count..(pair[1] + 1) * count])
+        for i in from..to {
+            let (a, d) = (g[2 * i], add3(g[2 * i], g[2 * i + 1]))
+            if is_zero(a) && is_zero(d) { continue }
+            let (low, high) = (mul3(x[2 * i], y[2 * i]), mul3(x[2 * i + 1], y[2 * i + 1]))
+            let q = mul3(add3(x[2 * i], x[2 * i + 1]), add3(y[2 * i], y[2 * i + 1]))
+            c0 = c0.xor(prover_isa.Wide.product(a, low))
+            c2 = c2.xor(prover_isa.Wide.product(a, q)).xor(prover_isa.Wide.product(d, add3(add3(low, high), q)))
+            c3 = c3.xor(prover_isa.Wide.product(d, q))
+        }
+    }
+    [c0.reduce(), c2.reduce(), c3.reduce()]
+}
+
+/// The cells of the one slot left after the last challenge, and their weights.
+pub fn Wiring.finish(mut w: Wiring, point: [leanvm_verifier.E]) -> Coefficients needs { std.tasks.Tasks } {
+    w.fold_slots(point[point.len() - 1].limbs())
+    let out = Coefficients { linear: [ZERO3; 32], squares: [ZERO3; 32], gates: [] }
+    for l in 0..32u64 {
+        out.squares[l] = mul3(w.slots[0], w.wires.lanes[l])
+        out.linear[l] = add3(w.weights[l], out.squares[l])
+    }
+    for g in w.gates { out.gates.push(if g.len() > 0 { g[0] } else { ZERO3 }) }
+    out
+}
+
+/// [[Wiring.finish]] from the equations alone, for a verifier that knows them.
+pub fn Wires.at(w: Wires, z: [[u64; 3]], point: [leanvm_verifier.E]) -> Coefficients needs { std.tasks.Tasks } {
+    let (p, count) = (leanvm_verifier.limbs_of(point), w.slots.len())
+    let (eq, t) = (kernel(p[..6]), kernel(p[6..]))
+    let (factor, out) = (inner(eq, z), Coefficients { linear: [ZERO3; 32], squares: [ZERO3; 32], gates: Vec.filled(w.pairs.len(), ZERO3) })
+    let bitness = mul3(factor, inner(t, w.slots))
+    for l in 0..32u64 {
+        out.squares[l] = mul3(bitness, w.lanes[l])
+        out.linear[l] = add3(out.squares[l], mul3(factor, inner(t, w.linear[l * count..(l + 1) * count])))
+    }
+    let shapes = Vec.with_capacity<[u64; 3]>(w.shapes.len())
+    for s in w.shapes { shapes.push(shape_value(s, eq, z)) }
+    for p in w.patches { out.linear[p.lane] = add3(out.linear[p.lane], mul3(mul3(p.weight, t[p.slot]), shapes[p.shape])) }
+    for g in w.gates { out.gates[g.pair] = add3(out.gates[g.pair], mul3(mul3(g.weight, t[g.slot]), factor)) }
+    out
+}
+
+/// All coefficients in one row, those of the squares before those of the gates.
+pub fn Coefficients.row(c: Coefficients) -> Vec<leanvm_verifier.E> {
+    let out = leanvm_verifier.lifted(c.linear)
+    for x in c.squares { out.push(leanvm_verifier.E.from_limbs(x)) }
+    for x in c.gates { out.push(leanvm_verifier.E.from_limbs(x)) }
+    out
+}
+
+/// The equations of the membership relation at one random point, as one linear form per hash call. Each coefficient
+/// already includes the random batch weight of the constraint it came from. This keeps shifted digest reads and the bit
+/// broadcast out of the witness.
+priv struct Membership {
+    linear: Vec<[leanvm_verifier.E; 32]>
+    target: leanvm_verifier.E
+    mix: Vec<leanvm_verifier.E>
+    batch: Vec<leanvm_verifier.E>
+    z: Vec<leanvm_verifier.E>
+}
+
+/// The bits of a word, weighted.
+priv fn bits_value(word: u64, z: [leanvm_verifier.E]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let sum = zero()
+    for i in 0..64u64 { if (word >> i) & 1 == 1 { sum = sum.add(z[i]) } }
+    sum
+}
+
+priv fn add_to(mut row: [leanvm_verifier.E], i: u64, x: leanvm_verifier.E) needs { leanvm_verifier.Trace } { row[i] = row[i].add(x) }
+
+pub fn Membership.new(
+    s: Statement, p: [leanvm_verifier.E], alpha: leanvm_verifier.E,
+) -> Membership needs { leanvm_verifier.Trace } {
+    let mix = leanvm_verifier.powers(alpha, 73)
+    let (batch, z) = (leanvm_verifier.eq_kernel(p[6..]), leanvm_verifier.eq_kernel(p[..6]))
+    let (linear, target): (Vec<[leanvm_verifier.E; 32]>, leanvm_verifier.E) = (Vec.filled(batch.len(), [zero(); 32]), zero())
+    let last = s.depth.to_u64() + 1
+    for j in 0..batch.len() {
+        let e = batch[j]
+        // Padding and capacity. Unused permutations have all-zero input.
+        for i in 8..25u64 { add_to(mut linear[j], i, e.mul(mix[32 + i])) }
+        if j <= last {
+            let block_ = mix[40].mul(bits_value(suffix(s.mode).to_u64(), z)).add(mix[48].mul(z[63]))
+            target = target.add(e.mul(block_))
+        } else {
+            for i in 0..8u64 { add_to(mut linear[j], i, e.mul(mix[32 + i])) }
+        }
+        if j < 2 {
+            let tag = words(domain(j == 1))
+            for i in 0..4u64 {
+                add_to(mut linear[j], i, e.mul(mix[32 + i]))
+                target = target.add(e.mul(mix[32 + i]).mul(bits_value(tag[i], z)))
+                add_to(mut linear[j], 4 + i, mix[57 + i])
+            }
+        }
+        if j >= 2 && j <= last {
+            let previous = if j == 2 { 0 } else { j - 1 }
+            for i in 0..4u64 {
+                add_to(mut linear[j], i, e.mul(mix[61 + i]))
+                add_to(mut linear[previous], 26 + i, e.mul(mix[61 + i]))
+            }
+        } else {
+            add_to(mut linear[j], 25, e.mul(mix[65]))
+        }
+        add_to(mut linear[j], 25, e.mul(mix[66]))
+    }
+    for k in 0..2u64 {
+        let (j, digest) = if k == 0 { (1u64, s.nullifier) } else { (if last == 1 { 0 } else { last }, s.root) }
+        let w = words(digest)
+        for i in 0..4u64 {
+            add_to(mut linear[j], 26 + i, batch[j].mul(mix[69 + i]))
+            target = target.add(batch[j].mul(mix[69 + i]).mul(public_value(w[i], z)))
+        }
+    }
+    Membership { linear: move linear, target, mix: move mix, batch: move batch, z: move z }
+}
+
+/// [[bits_value]] of a public word. A recorder gets its bits as sources.
+priv fn public_value(word: u64, z: [leanvm_verifier.E]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    if z[0].term().origin.is_literal() { return bits_value(word, z) }
+    let sum = zero()
+    for k in 0..64u64 { sum = sum.add(z[k].mul(leanvm_verifier.E.from_base(public_word((word >> k) & 1)))) }
+    sum
+}
+
+/// The same equations for the prover.
+priv fn Membership.wires(m: Membership) -> Wires {
+    let (count, mix) = (m.batch.len(), leanvm_verifier.limbs_of(m.mix))
+    let w = Wires.new(count)
+    w.slots = leanvm_verifier.limbs_of(m.batch)
+    for i in 0..30u64 { w.lanes[i] = mix[i] }
+    for i in 0..8u64 { w.pairs.push([25, i]) }
+    for j in 0..count {
+        for i in 0..32u64 { w.linear[i * count + j] = m.linear[j][i].limbs() }
+        let e = w.slots[j]
+        w.patch(j, 25, [0, 0, 0], mul3(mix[66], e))
+        for i in 0..8u64 { w.gates.push(Gate { slot: j, pair: i, weight: mul3(w.slots[j], mix[61 + i % 4]) }) }
+    }
+    w
+}
+
+/// The relation at values `v` of the 30 lanes, with their weights. The last of these scales the products.
+priv fn Membership.evaluate(
+    m: Membership, v: [leanvm_verifier.E], weights: [leanvm_verifier.E],
+) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let (boolean, mux) = (zero(), zero())
+    for i in 0..30u64 { boolean = boolean.add(m.mix[i].mul(v[i]).mul(v[i].add(one()))) }
+    for i in 0..4u64 { mux = mux.add(m.mix[61 + i].mul(v[i].add(v[i + 4]))) }
+    dot(v[..30], weights).add(weights[32].mul(boolean.add(v[25].mul(mux))))
+}
+
+/// What the masks of the lanes add to [[Membership.evaluate]]. The product masks are bound by [[Game.products]].
+priv fn Membership.form(
+    m: Membership, v: [leanvm_verifier.E], w: [leanvm_verifier.E],
+) -> Vec<Term> needs { leanvm_verifier.Trace } {
+    let form = block(WIRE, w[..30])
+    for i in 0..30u64 {
+        form.push(Term { at: SQUARE + i, weight: m.mix[i].mul(w[32]) })
+        form.push(Term { at: WIRE + i, weight: m.mix[i].mul(w[32]) })
+    }
+    for i in 0..4u64 {
+        let a = m.mix[61 + i].mul(w[32])
+        form.push(Term { at: WIRE + 25, weight: a.mul(v[i].add(v[i + 4])) })
+        form.push(Term { at: WIRE + i, weight: a.mul(v[25]) })
+        form.push(Term { at: WIRE + i + 4, weight: a.mul(v[25]) })
+        form.push(Term { at: MUX + i, weight: a })
+        form.push(Term { at: MUX + 4 + i, weight: a })
+    }
+    form
+}
+
+/// Check the equations of a membership statement. Leaves a claim about the lanes of the table.
+pub fn Game.membership_wiring<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, s: Statement, n: u64,
+) -> Claim needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let p = g.draw(n)
+    let m = Membership.new(s, p, g.sample())
+    // Empty for a verifier.
+    let prover: Vec<Wiring> = []
+    if g.tables.proving() { prover.push(Wiring.new(g.tables, m.wires(), leanvm_verifier.limbs_of(m.z))) }
+    let sc = g.begin(m.target, true)?
+    for _ in 0..n {
+        let c = if prover.len() > 0 { prover[0].round(g.tables, sc.point) } else { [ZERO3; 3] }
+        let _ = g.round(mut sc, c)?
+    }
+    g.end(sc)
+    let row: Vec<[u64; 3]> = Vec.filled(30, ZERO3)
+    if prover.len() > 0 {
+        let _ = prover[0].finish(sc.point)
+        for l in 0..30u64 { row[l] = prover[0].cells[l] }
+    }
+    let lanes = g.masked(WIRE, row)?
+    let z = leanvm_verifier.eq_kernel(sc.point[..6])
+    let factor = dot(m.z, z)
+    // Contract the batch selectors before multiplying by the lane coefficients.
+    let t = leanvm_verifier.eq_kernel(sc.point[6..])
+    let last = s.depth.to_u64() + 1
+    let all = dot(m.batch, t)
+    let unused = dot(m.batch[last + 1..], t[last + 1..])
+    let path = dot(m.batch[2..=last], t[2..=last])
+    let previous = zero()
+    for j in 2..=last { previous = previous.add(m.batch[j].mul(t[if j == 2 { 0 } else { j - 1 }])) }
+    let root = if last == 1 { 0 } else { last }
+    let output = m.batch[1].mul(t[1]).add(m.batch[root].mul(t[root]))
+    let weights = [zero(); 33]
+    for i in 0..4u64 {
+        weights[i] = factor.mul(all.add(path).mul(m.mix[32 + i]).add(path.mul(m.mix[61 + i])))
+        weights[4 + i] = factor.mul(unused.mul(m.mix[36 + i]).add(t[0].add(t[1]).mul(m.mix[57 + i])))
+        weights[26 + i] = factor.mul(previous.mul(m.mix[61 + i]).add(output.mul(m.mix[69 + i])))
+    }
+    weights[32] = all.mul(factor)
+    for i in 8..25u64 { weights[i] = weights[32].mul(m.mix[32 + i]) }
+    let broadcast = all.mul(m.mix[66])
+    weights[25] = factor.mul(all.add(path).mul(m.mix[65]).add(broadcast)).add(broadcast.mul(z[0]))
+    g.ledger.finish(sc.claim.add(m.evaluate(lanes, weights)), m.form(lanes, weights))
+    let (powers, mix) = (leanvm_verifier.powers(g.sample(), 32), [zero(); 32])
+    for i in 0..30u64 { mix[i] = powers[i] }
+    Claim { point: move sc.point, lanes: mix, value: dot(lanes, mix), delta: block(WIRE, mix[..30]) }
+}

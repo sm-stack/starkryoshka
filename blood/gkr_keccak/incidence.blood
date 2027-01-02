@@ -1,0 +1,234 @@
+/// Two sumchecks over the public index of a circuit, and the reduction of their end to one opening of it. They touch
+/// addresses, selectors and challenges only. No wire values enter them.
+namespace gkr_keccak
+
+/// Products of address bits, sums of selectors and the byte value: everything that the gate of a word multiplies.
+const GROUPS: u64 = 23
+const AFFINE: u64 = 78
+/// The factors of an address, seven selectors, the byte value and the equality weight.
+const COLS: u64 = 87
+
+/// The gate of the index at fixed challenges. Bit `i` of an address contributes `affine[i][bit]`.
+priv struct Factors {
+    layout: Layout
+    affine: [[leanvm_verifier.E; 2]; 78]
+    coeff: [leanvm_verifier.E; 12]
+    byte: [leanvm_verifier.E; 8]
+}
+
+/// The sum of selectors that a kind belongs to.
+priv fn selector(i: u64) -> u64 { if i < 4 { 0 } else { std.num.min(i - 4, 6) } }
+
+/// The coordinates of the cells, outputs, and bit positions, and the coefficient of every kind.
+pub fn Factors.new(
+    alpha: leanvm_verifier.E, beta: leanvm_verifier.E, slot: [leanvm_verifier.E], batch: [leanvm_verifier.E],
+    lanes: [leanvm_verifier.E], src: [leanvm_verifier.E], dst: [leanvm_verifier.E], coeff: [leanvm_verifier.E; 12],
+) -> Factors needs { leanvm_verifier.Trace } {
+    let (l, affine) = (Layout.new(slot.len()), [[one(); 2]; 78])
+    let (x, y) = (alpha, beta)
+    for i in 0..l.slot {
+        affine[i][1] = x
+        x = x.square()
+    }
+    for i in l.lane..l.src {
+        affine[i][1] = y
+        y = y.square()
+    }
+    for i in 0..slot.len() { affine[l.slot + i] = [one().add(slot[i]), slot[i]] }
+    for i in 0..src.len() { affine[l.src + i] = [one().add(src[i]), src[i]] }
+    for i in 0..dst.len() { affine[l.dst + i] = [one().add(dst[i]), dst[i]] }
+    for i in 0..batch.len() { affine[l.kind + i] = [one().add(batch[i]), batch[i]] }
+    for i in 0..lanes.len() { affine[l.kind + l.slot_bits() + i] = [one().add(lanes[i]), lanes[i]] }
+    let (low, byte) = (leanvm_verifier.eq_kernel(dst[..3]), [zero(); 8])
+    for i in 0..8u64 { byte[i] = low[i] }
+    Factors { layout: l, affine, coeff, byte }
+}
+
+/// The gate at the values of all groups.
+pub fn Factors.incidence(f: Factors, v: [leanvm_verifier.E]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    // Keep both one-hot groups linear through the address sumcheck. Multiply their extensions here, adding one degree
+    // to the incidence gate.
+    let flags = [zero(); 7]
+    if f.layout.factored() {
+        for i in 0..KINDS {
+            flags[selector(i)] = flags[selector(i)].add(v[13 + i / 4].mul(v[16 + i % 4].mul(f.coeff[i])))
+        }
+    } else {
+        for i in 0..7u64 { flags[i] = v[13 + i] }
+    }
+    let alpha = v[0].mul(v[1]).mul(v[2])
+    let slot = v[3].mul(v[4]).mul(v[5])
+    let word = flags[0].add(flags[1].mul(v[6].mul(v[7])))
+    let patch = flags[2].mul(v[6].mul(v[7]).mul(v[8].mul(v[9]))).add(flags[3].mul(v[7].mul(v[9])))
+    let double = flags[6].mul(v[21].mul(v[22]))
+    let literal = flags[4].mul(v[9].mul(v[20]))
+    let value = word.add(patch).add(double.add(literal))
+    let output = flags[5].mul(v[10].mul(v[11]).mul(v[12]))
+    slot.mul(alpha.mul(value).add(output))
+}
+
+/// The groups of a row of columns.
+pub fn Factors.products(f: Factors, row: [leanvm_verifier.E; 87]) -> [leanvm_verifier.E; 23] needs { leanvm_verifier.Trace } {
+    let (out, ranges) = ([zero(); 23], f.layout.ranges())
+    for i in 0..GROUPS {
+        out[i] = if i < 13 {
+            let product = row[ranges[i][0]]
+            for j in ranges[i][0] + 1..ranges[i][1] { product = product.mul(row[j]) }
+            product
+        } else if i == 21 {
+            row[f.layout.dst - 2].mul(row[f.layout.dst - 1])
+        } else if i == 22 {
+            row[f.layout.kind - 2].mul(row[f.layout.kind - 1])
+        } else {
+            row[AFFINE + i - 13]
+        }
+    }
+    out
+}
+
+/// The gate of the address sumcheck.
+pub fn Factors.combine(
+    f: Factors, row: [leanvm_verifier.E; 87], scales: [leanvm_verifier.E],
+) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    row[COLS - 1].mul(dot(scales, f.products(row)))
+}
+
+/// The columns at a point where the word has these bits.
+pub fn Factors.terminal(
+    f: Factors, bits: [leanvm_verifier.E], eq: leanvm_verifier.E,
+) -> [leanvm_verifier.E; 87] needs { leanvm_verifier.Trace } {
+    let (row, l) = ([zero(); 87], f.layout)
+    for i in 0..l.kind + l.slot_bits() + 5 {
+        let (a, b) = (f.affine[i][0], f.affine[i][1])
+        row[i] = a.add(a.add(b).mul(bits[l.bit(i)]))
+    }
+    if l.factored() {
+        for i in 0..7u64 { row[AFFINE + i] = bits[l.kind + i] }
+    } else {
+        for i in 0..KINDS {
+            let at = AFFINE + selector(i)
+            row[at] = row[at].add(f.coeff[i].mul(bits[l.kind + i]))
+        }
+    }
+    row[COLS - 2] = dot(f.byte, bits[l.src..l.src + 8])
+    row[COLS - 1] = eq
+    row
+}
+
+/// One round of a public sumcheck. The prover sends all coefficients except the linear one, which the running claim
+/// determines.
+priv fn Game.advance<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, mut claim: leanvm_verifier.E, mut values: [leanvm_verifier.E],
+) -> leanvm_verifier.E needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    g.send_public(mut values)?
+    let (r, tail) = (g.sample(), zero())
+    for down in 1..values.len() { tail = tail.mul(r).add(values[values.len() - down]) }
+    claim = values[0].add(r.mul(claim.add(leanvm_verifier.E.sum(values[1..])).add(r.mul(tail))))
+    r
+}
+
+/// The coefficients of a round polynomial as messages, without the linear one.
+priv fn skip_linear(sums: [[u64; 3]], mut out: [leanvm_verifier.E]) {
+    for i in 0..out.len() { out[i] = leanvm_verifier.E.from_limbs(sums[if i == 0 { 0 } else { i + 1 }]) }
+}
+
+/// Reduce a claim about the sum of the gate over an index of `2^n` words to one value of the index. Only the prover has
+/// the `words`.
+pub fn Game.index_sum<C: Channel, S: leanvm_verifier.Duplex<R>, R: std.Copy>(
+    mut g: Game<C, S>, f: Factors, words: [u64], n: u64, sum: leanvm_verifier.E, root: R,
+) -> leanpcs.PcsClaim<R> needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let (proving, large) = (words.len() > 0, f.layout.factored())
+    let (claim, r, messages) = (sum, Vec.with_capacity<leanvm_verifier.E>(n), [zero(); 12])
+    let gate: Vec<GateSum> = if proving { [GateSum.new(f)] } else { [] }
+    for _ in 0..n {
+        if proving { skip_linear(gate[0].round(words), mut messages) }
+        let x = g.advance(mut claim, mut messages[..if large { 12u64 } else { 11 }])?
+        r.push(x)
+        if proving { gate[0].fold(words, x.limbs()) }
+    }
+    let v = [zero(); 23]
+    if proving { for i in 0..GROUPS { v[i] = leanvm_verifier.E.from_limbs(gate[0].rows[0][i]) } }
+    gate = []
+    g.send_public(mut v)?
+    require(claim.checked_equal(f.incidence(v)), .TableSumcheckTerminal)?
+
+    // Every group at r is the sum of its products over the addresses, weighted by eq(r, x).
+    let scales = leanvm_verifier.powers(g.sample(), GROUPS)
+    claim = dot(scales, v)
+    let p = Vec.with_capacity<leanvm_verifier.E>(n)
+    let address: Vec<AddressSum> = if proving { [AddressSum.new(f, words, leanvm_verifier.limbs_of(r), leanvm_verifier.limbs_of(scales))] } else { [] }
+    for _ in 0..n {
+        if proving { skip_linear(address[0].round(words), mut messages[..9]) }
+        let x = g.advance(mut claim, mut messages[..if large { 9u64 } else { 8 }])?
+        p.push(x)
+        if proving { address[0].fold(x.limbs()) }
+    }
+    address = []
+    let bits = [zero(); 64]
+    if proving {
+        let sums = index_bits(words, kernel(leanvm_verifier.limbs_of(p)))
+        for i in 0..64u64 { bits[i] = leanvm_verifier.E.from_limbs(sums[i]) }
+    }
+    g.send_public(mut bits)?
+    let eq = leanvm_verifier.eq_eval(r, p)?
+    require(claim.checked_equal(f.combine(f.terminal(bits, eq), scales)), .TableSumcheckTerminal)?
+
+    // Ring switch: only the index is in K, and its weights are already in E.
+    let coins: [leanvm_verifier.E; 16] = [zero(); 16]
+    for i in 0..16u64 { coins[i] = g.sample() }
+    let switched = leanvm_verifier.ring_switch_challenges(p.clone(), bits, coins)
+    claim = switched.target
+    let weights: Vec<[u64; 3]> = if proving { ring_weights(leanvm_verifier.limbs_of(p), coins) } else { [] }
+    let (table, point): (Vec<[u64; 3]>, Vec<leanvm_verifier.E>) = ([], [])
+    for i in 0..n {
+        if proving {
+            let m = if i == 0 { word_messages(words, weights) } else { leanvm_verifier.messages(table, weights) }
+            for j in 0..2u64 { messages[j] = leanvm_verifier.E.from_limbs(m[j]) }
+        }
+        let x = g.advance(mut claim, mut messages[..2])?
+        point.push(x)
+        if proving {
+            table = if i == 0 { fold_index(words, x.limbs()) } else { leanvm_verifier.fold(table, x.limbs()) }
+            weights = leanvm_verifier.fold(weights, x.limbs())
+        }
+    }
+    let value = [if proving { leanvm_verifier.E.from_limbs(table[0]) } else { zero() }]
+    g.send_public(mut value[..])?
+    require(claim.checked_equal(value[0].mul(switched.weight.at(point)?)), .TableSumcheckTerminal)?
+    leanpcs.PcsClaim { root, point: move point, value: value[0] }
+}
+
+/// Words per task below.
+const INDEX_RUN: u64 = 4096
+
+/// The bits of the index at a point with this equality table.
+priv fn index_bits(words: [u64], weights: [[u64; 3]]) -> [[u64; 3]; 64] needs { std.tasks.Tasks } {
+    let parts: Vec<[[u64; 3]; 64]> = Vec.filled(words.len() / INDEX_RUN, [ZERO3; 64])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut out =>
+        out[0] = bit_sums(words[k * INDEX_RUN..(k + 1) * INDEX_RUN], weights[k * INDEX_RUN..(k + 1) * INDEX_RUN])
+    }
+    let out = [ZERO3; 64]
+    for k in 0..parts.len() { for i in 0..64u64 { out[i] = add3(out[i], parts[k][i]) } }
+    out
+}
+
+/// [[leanvm_verifier.messages]] for a table of words.
+priv fn word_messages(words: [u64], weights: [[u64; 3]]) -> [[u64; 3]; 2] needs { std.tasks.Tasks } {
+    let parts: Vec<[[u64; 3]; 2]> = Vec.filled(words.len() / INDEX_RUN, [ZERO3; 2])
+    std.tasks.par_for_chunks_mut(mut parts, 1) { k, mut out =>
+        let m = prover_isa.base_messages(words[k * INDEX_RUN..(k + 1) * INDEX_RUN], weights[k * INDEX_RUN..(k + 1) * INDEX_RUN])
+        out[0] = [m[0].reduce(), m[1].reduce()]
+    }
+    let out = [ZERO3; 2]
+    for p in parts { out = [add3(out[0], p[0]), add3(out[1], p[1])] }
+    out
+}
+
+/// [[leanvm_verifier.fold]] for a table of words.
+priv fn fold_index(words: [u64], r: [u64; 3]) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let (out, coin): (Vec<[u64; 3]>, prover_isa.Factor) = (Vec.filled(words.len() / 2, ZERO3), prover_isa.Factor.new(r))
+    std.tasks.par_for_chunks_mut(mut out, INDEX_RUN / 2) { k, mut out =>
+        prover_isa.fold_words(words[k * INDEX_RUN..(k + 1) * INDEX_RUN], coin, mut out)
+    }
+    out
+}

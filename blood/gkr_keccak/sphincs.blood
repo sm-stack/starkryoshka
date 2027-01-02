@@ -1,0 +1,269 @@
+/// leanSPHINCS:160-v1. Addresses use FIPS 205 compressed big-endian fields. The circuit depends only on the
+/// parameters. WOTS+C digits stay private: every chain computes all 15 steps and keeps the state until the step index
+/// reaches its digit. Each layer checks the digit sum.
+namespace gkr_keccak
+
+/// FORS and three-layer WOTS+C parameters with 20-byte nodes.
+@derive(Copy)
+pub struct LeanSphincsParams {
+    /// Number of FORS trees.
+    pub k: u64
+    /// Height of each FORS tree.
+    pub a: u64
+    /// Hypertree heights from the bottom up.
+    pub heights: [u64; 3]
+    /// Number of base-16 chains per layer.
+    pub chains: u64
+    /// Required digit sum per layer.
+    pub target: u64
+}
+
+/// leanSPHINCS:160-v1, 6772 signature bytes.
+pub const LeanSphincsParams.STANDARD: LeanSphincsParams = LeanSphincsParams {
+    k: 17, a: 10, heights: [5, 5, 20], chains: 40, target: 375,
+}
+/// Insecure reduced test geometry.
+pub const LeanSphincsParams.TEST: LeanSphincsParams = LeanSphincsParams {
+    k: 2, a: 2, heights: [1, 1, 1], chains: 4, target: 30,
+}
+
+/// Bytes of a node.
+const NODE: u64 = 20
+
+/// At most 40 digits of at most 15, so a layer's sum is at most 600 and its additions cannot overflow.
+priv fn supported(p: LeanSphincsParams) -> bool {
+    let h = p.heights
+    for height in h { if height < 1 || height > 32 { return false } }
+    p.k >= 1 && p.k <= 27 && p.a >= 1 && p.a <= 20 && p.k * p.a <= 216 && h[0] <= 8 && h[1] + h[2] <= 32
+        && p.chains >= 1 && p.chains <= 40 && p.target <= 15 * p.chains
+}
+
+/// Serialized length excluding word padding, for supported geometries.
+pub fn LeanSphincsParams.signature_bytes(p: LeanSphincsParams) -> u64 {
+    if !supported(p) { return 0 }
+    NODE * (1 + p.k * (1 + p.a) + 3 * p.chains + p.heights[0] + p.heights[1] + p.heights[2]) + 12
+}
+
+/// A byte of a hash input: a literal, or eight bits of a word from a position.
+@derive(Copy)
+priv enum Byte { Literal(u8), Wire(Word64, u64) }
+
+priv fn push_wires(mut out: Vec<Byte>, words: [Word64]) { for w in words { for i in 0..8u64 { out.push(.Wire(w, 8 * i)) } } }
+
+priv fn wires(words: [Word64]) -> Vec<Byte> {
+    let out: Vec<Byte> = []
+    push_wires(mut out, words)
+    out
+}
+
+priv fn push_literals(mut out: Vec<Byte>, bytes: [u8]) { for b in bytes { out.push(.Literal(b)) } }
+
+/// Up to eight bytes as a word. A whole register is its own word.
+priv fn word_of(mut c: CircuitBuilder, bytes: [Byte]) -> Word64 {
+    let (parts, literal): (Vec<Field>, u64) = ([], 0)
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            .Literal(v) => literal |= v.to_u64() << (8 * i)
+            .Wire(word, from) => parts.push(Field { word, from, to: 8 * i, length: 8 })
+        }
+    }
+    if parts.len() == 8 {
+        let (first, whole) = (parts[0].word, true)
+        for p in parts { whole = whole && p.from == p.to && p.word.builder == first.builder && p.word.id == first.id }
+        if whole { return first }
+    }
+    pack(mut c, parts, literal)
+}
+
+/// Keccak-256 of bytes.
+priv fn hash_bytes(mut c: CircuitBuilder, move bytes: Vec<Byte>) -> Vec<Byte> {
+    bytes.push(.Literal(1))
+    while bytes.len() % 136 != 0 { bytes.push(.Literal(0)) }
+    let zero = c.const_word64(0)
+    let state = [zero; 25]
+    let end = c.const_word64(1u64 << 63)
+    let blocks = bytes.len() / 136
+    for i in 0..blocks {
+        for l in 0..17u64 {
+            let at = 136 * i + 8 * l
+            let w = word_of(mut c, bytes[at..at + 8])
+            state[l] = if i == 0 { w } else { xor_words(mut c, state[l], w, zero) }
+        }
+        if i + 1 == blocks { state[16] = xor_words(mut c, state[16], end, zero) } else { state = c.keccak_f1600(state) }
+    }
+    wires(digest_at(permute(mut c, state, false)))
+}
+
+/// The low `n` bytes of a word, big-endian.
+priv fn push_be(mut out: Vec<Byte>, w: Word64, n: u64) { for i in 1..=n { out.push(.Wire(w, 8 * (n - i))) } }
+
+/// A literal in four big-endian bytes.
+priv fn push_number(mut out: Vec<Byte>, x: u64) { push_literals(mut out, transcript.be8(x)[4..]) }
+
+/// An address: the public seed, the layer, the tree and the leaf.
+@derive(Copy)
+priv struct Address { seed: [Byte; 20], layer: u8, tree: Word64, leaf: Word64 }
+
+/// The second index of an address.
+@derive(Copy)
+priv enum Index { Number(u64), Word(Word64) }
+
+/// A tweaked hash of 20 bytes.
+priv fn tweaked(mut c: CircuitBuilder, a: Address, kind: u8, height: u64, index: Index, data: [Byte]) -> Vec<Byte> {
+    let input = a.seed.to_vec()
+    input.push(.Literal(a.layer))
+    push_be(mut input, a.tree, 8)
+    input.push(.Literal(kind))
+    if kind == 2 { push_number(mut input, 0) } else { push_be(mut input, a.leaf, 4) }
+    push_number(mut input, height)
+    match index {
+        .Number(x) => push_number(mut input, x)
+        .Word(w) => push_be(mut input, w, 4)
+    }
+    for b in data { input.push(b) }
+    let out = hash_bytes(mut c, move input)
+    out.truncate(NODE)
+    out
+}
+
+/// Climb from a node along its siblings.
+priv fn climb(mut c: CircuitBuilder, a: Address, kind: u8, index: Word64, move node: Vec<Byte>, siblings: [Byte]) -> Vec<Byte> {
+    let at = index
+    for level in 0..siblings.len() / NODE {
+        let sibling = siblings[NODE * level..NODE * (level + 1)]
+        let bit = c.bit(at, 0)
+        let (left, right): (Vec<Byte>, Vec<Byte>) = ([], [])
+        let zero = c.const_word64(0)
+        for k in 0..3u64 {
+            let (from, to) = (8 * k, std.num.min(8 * k + 8, NODE))
+            let x = word_of(mut c, node[from..to])
+            let y = word_of(mut c, sibling[from..to])
+            let l = c.select_word64(bit, x, y)
+            let xy = xor_words(mut c, x, y, zero)
+            let r = xor_words(mut c, xy, l, zero)
+            push_wires(mut left, [l])
+            push_wires(mut right, [r])
+        }
+        at = pack(mut c, [Field { word: at, from: 1, to: 0, length: 31 }], 0)
+        left.truncate(NODE)
+        for b in right[..NODE] { left.push(b) }
+        node = tweaked(mut c, a, kind, level + 1, .Word(at), left)
+    }
+    node
+}
+
+/// `len` bits of a digest from bit `start`, most significant first, above nothing but the literal `base`.
+priv fn bit_field(mut c: CircuitBuilder, d: [Byte], start: u64, len: u64, base: u64) -> Word64 {
+    let parts = Vec.with_capacity<Field>(len)
+    for i in 0..len {
+        let j = start + len - 1 - i
+        if d[j / 8] is .Wire(word, from) { parts.push(Field { word, from: from + 7 - j % 8, to: i, length: 1 }) }
+    }
+    pack(mut c, parts, base)
+}
+
+/// Entry `j` is set when the digit is at most `j`, using 11 selections. Adding bit `b` above a table `t` gives `t AND
+/// NOT b`, then `NOT b`, then `t OR NOT b`. The last part is the XOR of `t` and the other two, so it needs no product.
+priv fn reached(mut c: CircuitBuilder, digit: Word64) -> Vec<Bit> {
+    let zero = c.const_word64(0)
+    let ones = c.const_word64(std.u64.MAX)
+    let table: Vec<Word64> = []
+    for i in 0..4u64 {
+        let bit = c.bit(digit, i)
+        let clear = xor_words(mut c, bit.word, ones, zero)
+        let next: Vec<Word64> = []
+        for t in table { next.push(c.select_word64(bit, t, zero)) }
+        let upper: Vec<Word64> = []
+        for k in 0..table.len() { upper.push(xor_words(mut c, table[k], next[k], clear)) }
+        next.push(clear)
+        next.append_copy(upper)
+        table = move next
+    }
+    let out: Vec<Bit> = []
+    for word in table { out.push(Bit { word }) }
+    out
+}
+
+/// What is left of a signature.
+priv struct Cursor { bytes: Vec<Byte>, at: u64 }
+
+priv fn take(mut s: Cursor, len: u64) -> Vec<Byte> {
+    s.at += len
+    s.bytes[s.at - len..s.at].to_vec()
+}
+
+/// The three words of a node.
+priv fn node_words(mut c: CircuitBuilder, node: [Byte]) -> [Word64; 3] {
+    [word_of(mut c, node[..8]), word_of(mut c, node[8..16]), word_of(mut c, node[16..NODE])]
+}
+
+/// Verify little-endian packed `PK.seed || PK.root`, message and signature. The last signature word must be zero
+/// padded. The wiring and verifying key depend only on the parameters, so one key covers every signature.
+pub fn verify_lean_sphincs(
+    mut c: CircuitBuilder, p: LeanSphincsParams, pk: [Word64; 5], message: [Word64; 5], signature: [Word64],
+) {
+    if !supported(p) || signature.len() != (p.signature_bytes() + 7) / 8 {
+        c.invalid = true
+        return
+    }
+    let key = wires(pk)
+    let seed = [key[0]; 20]
+    for i in 0..NODE { seed[i] = key[i] }
+    let sig = Cursor { bytes: wires(signature), at: 0 }
+    let zero = c.const_word64(0)
+    let padding = word_of(mut c, sig.bytes[p.signature_bytes()..])
+    c.assert_eq_word64(padding, zero)
+    let input = take(mut sig, NODE)
+    input.append_copy(key)
+    push_literals(mut input, b"\x00\x12leanSPHINCS:160-v1")
+    push_wires(mut input, message)
+    let d = hash_bytes(mut c, move input)
+    let md = (p.k * p.a + 7) / 8 * 8
+    let h = p.heights[1] + p.heights[2]
+    let tree = bit_field(mut c, d, md + 32 - h, h, 0)
+    let leaf = bit_field(mut c, d, md + 40 - p.heights[0], p.heights[0], 0)
+    let forest = Address { seed, layer: 0, tree, leaf }
+    let roots: Vec<Byte> = []
+    for i in 0..p.k {
+        let index = bit_field(mut c, d, i * p.a, p.a, i << p.a)
+        let secret = take(mut sig, NODE)
+        let node = tweaked(mut c, forest, 3, 0, .Word(index), secret)
+        roots.append_copy(climb(mut c, forest, 3, index, move node, take(mut sig, NODE * p.a)))
+    }
+    let signed = tweaked(mut c, forest, 4, 0, .Number(0), roots)
+    let target = c.const_word64(p.target)
+    for layer in 0..3u64 {
+        let height = p.heights[layer]
+        if layer > 0 {
+            leaf = pack(mut c, [Field { word: tree, from: 0, to: 0, length: height }], 0)
+            tree = pack(mut c, [Field { word: tree, from: height, to: 0, length: 64 - height }], 0)
+        }
+        let address = Address { seed, layer: layer.to_u8(), tree, leaf }
+        signed.append_copy(take(mut sig, 4))
+        let encoding = tweaked(mut c, address, 7, 0, .Number(0), signed)
+        let (ends, sum): (Vec<Byte>, Word64) = ([], zero)
+        for i in 0..p.chains {
+            let digit = bit_field(mut c, encoding, 4 * i, 4, 0)
+            sum = c.checked_add64(sum, digit)
+            let step = node_words(mut c, take(mut sig, NODE))
+            let active = reached(mut c, digit)
+            for j in 0..active.len() {
+                let next = tweaked(mut c, address, 0, i, .Number(j), wires(step)[..NODE])
+                for k in 0..3u64 {
+                    let y = word_of(mut c, next[8 * k..std.num.min(8 * k + 8, NODE)])
+                    step[k] = c.select_word64(active[j], step[k], y)
+                }
+            }
+            for b in wires(step)[..NODE] { ends.push(b) }
+        }
+        c.assert_eq_word64(sum, target)
+        let node = tweaked(mut c, address, 1, 0, .Number(0), ends)
+        signed = climb(mut c, address, 2, leaf, move node, take(mut sig, height * NODE))
+    }
+    for k in 0..3u64 {
+        let (from, to) = (8 * k, std.num.min(8 * k + 8, NODE))
+        let x = word_of(mut c, signed[from..to])
+        let y = word_of(mut c, key[NODE + from..NODE + to])
+        c.assert_eq_word64(x, y)
+    }
+}

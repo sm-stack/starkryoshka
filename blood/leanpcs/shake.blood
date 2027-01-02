@@ -1,0 +1,211 @@
+/// leanEthereum/leanPCS 67e63be3 verifier transcript, MIT OR Apache-2.0.
+///
+/// SHAKE hashes trees and seeds. WHIR draws use the upstream Keccak overwrite duplex.
+namespace leanpcs
+
+const RATE_BYTES: u64 = 136
+const RATE_WORDS: u64 = 17
+/// Lanes of a duplex block: four scalars of three words and a tag.
+const DUPLEX_LANES: u64 = 16
+const TAG_OBSERVE: u64 = 1
+const TAG_NONCE: u64 = 4
+const SHAKE_SUFFIX: u8 = 0x1f
+
+/// First rate block of the SHAKE256 sponge with the given delimited suffix. Used also by the app's domain-0x02
+/// chain.
+pub fn sponge_block(data: [u8], suffix: u8) -> [u8; 136] {
+    let state: [u64; 25] = [0; 25]
+    let blocks = data.len() / RATE_BYTES
+    for b in 0..blocks {
+        absorb_block(mut state, data[b * RATE_BYTES..(b + 1) * RATE_BYTES])
+    }
+    let (tail, last): ([u8], [u8; 136]) = (data[blocks * RATE_BYTES..], [0; 136])
+    let _ = std.slice.copy_from(mut last[..tail.len()], tail)
+    last[tail.len()] = suffix
+    last[RATE_BYTES - 1] ^= 0x80
+    absorb_block(mut state, last)
+    let out: [u8; 136] = [0; 136]
+    for i in 0..RATE_WORDS { std.bytes.store_u64_le_slice(mut out, 8 * i, state[i]) }
+    out
+}
+
+priv fn absorb_block(mut state: [u64; 25], block: [u8]) {
+    for i in 0..RATE_WORDS { state[i] ^= std.bytes.load_u64_le(block, 8 * i) }
+    transcript.keccak_f1600(mut state)
+}
+
+/// SHAKE256 with 320 bits of output.
+pub fn shake320(data: [u8]) -> [u8; 40] {
+    let (block, out): ([u8; 136], [u8; 40]) = (sponge_block(data, SHAKE_SUFFIX), [0; 40])
+    let _ = std.slice.copy_from(mut out, block[..40])
+    out
+}
+
+/// SHAKE256 trees with 40-byte nodes at rate 1/2.
+@derive(Copy)
+pub struct Shake256_320 {}
+
+impl HashSuite<Keccak, [u8; 40]> for Shake256_320 {
+    fn leaf_order() -> leanvm_verifier.LeafOrder { .Descending }
+    fn log_inv_rate() -> u64 { 1 }
+    fn schedule_at(index: u64) -> Schedule { SHAKE[index] }
+    fn tagged(tag: u64, header: u64) -> Keccak {
+        let bytes: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_from(mut bytes[..16], b"leanpcs/app/v2__")
+        std.bytes.store_u64_le_slice(mut bytes, 16, tag)
+        std.bytes.store_u64_le_slice(mut bytes, 24, header)
+        Keccak.seeded(shake320(bytes))
+    }
+    fn claim_seed(claim: PcsClaim<[u8; 40]>) -> Keccak fails { leanvm_verifier.VerifierError } {
+        Keccak.seeded(shake320(claim.encode<Keccak, [u8; 40]>()?))
+    }
+}
+
+/// The overwrite duplex.
+pub struct Keccak {
+    priv state: [u64; 25]
+    /// Lanes of the block that are already written.
+    priv pending: u64
+    /// The challenge that a grind's permutation drew.
+    priv ground: Option<leanvm_verifier.E>
+}
+
+pub fn Keccak.seeded(seed: [u8; 40]) -> Keccak {
+    let state: [u64; 25] = [0; 25]
+    for i in 0..5u64 { state[i] = std.bytes.load_u64_le(seed, 8 * i) }
+    transcript.keccak_f1600(mut state)
+    Keccak { state, pending: 0, ground: .None }
+}
+
+priv fn Keccak.duplex(mut k: Keccak) {
+    for i in k.pending..DUPLEX_LANES { k.state[i] = 0 }
+    transcript.keccak_f1600(mut k.state)
+    k.pending = 0
+}
+
+priv fn Keccak.absorb(mut k: Keccak, x: leanvm_verifier.E, tag: u64) {
+    if k.pending == DUPLEX_LANES { k.duplex() }
+    let words = x.limbs()
+    for i in 0..3u64 { k.state[k.pending + i] = words[i] }
+    k.state[k.pending + 3] = tag
+    k.pending += 4
+}
+
+priv fn Keccak.challenge(k: Keccak) -> leanvm_verifier.E {
+    leanvm_verifier.E.new(k.state[0] ^ k.state[3], k.state[1] ^ k.state[3], k.state[2])
+}
+
+/// Digests of the two states.
+@inline(always)
+priv fn digests(s: [simd<u64, 2>; 25]) -> ([u8; 40], [u8; 40]) {
+    let (a, b): ([u8; 40], [u8; 40]) = ([0; 40], [0; 40])
+    for i in 0..5u64 {
+        std.bytes.store_u64_le_slice(mut a, 8 * i, s[i].lane(0))
+        std.bytes.store_u64_le_slice(mut b, 8 * i, s[i].lane(1))
+    }
+    (a, b)
+}
+
+/// Both leaf rows and parent inputs consist of whole little-endian lanes. So they go directly into the two states,
+/// with a padding block of its own when the last lane exactly fills the rate.
+priv fn hash_rows_x2(a: [u64], b: [u64]) -> ([u8; 40], [u8; 40]) requires a.len() == b.len() {
+    let s: [simd<u64, 2>; 25] = [std.simd.u64x2.splat(0); 25]
+    let at = 0u64
+    while at + RATE_WORDS <= a.len() {
+        for j in 0..RATE_WORDS { s[j] = s[j] ^ std.simd.u64x2.from_array([a[at + j], b[at + j]]) }
+        prover_isa.keccak_pair(mut s, leanvm_verifier.KECCAK_RC)
+        at += RATE_WORDS
+    }
+    let take = a.len() - at
+    for j in 0..take { s[j] = s[j] ^ std.simd.u64x2.from_array([a[at + j], b[at + j]]) }
+    s[take] = s[take] ^ std.simd.u64x2.splat(SHAKE_SUFFIX.to_u64())
+    s[RATE_WORDS - 1] = s[RATE_WORDS - 1] ^ std.simd.u64x2.splat(1u64 << 63)
+    prover_isa.keccak_pair(mut s, leanvm_verifier.KECCAK_RC)
+    digests(s)
+}
+
+/// The parents of four nodes.
+priv fn hash_nodes_x2(nodes: [[u8; 40]]) -> ([u8; 40], [u8; 40]) requires nodes.len() == 4 {
+    let s: [simd<u64, 2>; 25] = [std.simd.u64x2.splat(0); 25]
+    for side in 0..2u64 {
+        for j in 0..5u64 {
+            s[5 * side + j] = std.simd.u64x2.from_array([
+                std.bytes.load_u64_le(nodes[side], 8 * j), std.bytes.load_u64_le(nodes[2 + side], 8 * j),
+            ])
+        }
+    }
+    s[10] = std.simd.u64x2.splat(SHAKE_SUFFIX.to_u64())
+    s[RATE_WORDS - 1] = std.simd.u64x2.splat(1u64 << 63)
+    prover_isa.keccak_pair(mut s, leanvm_verifier.KECCAK_RC)
+    digests(s)
+}
+
+impl leanvm_verifier.Duplex<[u8; 40]> for Keccak {
+    fn root_bytes() -> u64 { 40 }
+    fn root_padding() -> u64 { 8 }
+    fn encode(root: [u8; 40]) -> Vec<u8> { root.to_vec() }
+    fn decode(bytes: [u8]) -> Option<[u8; 40]> {
+        if bytes.len() != 40 { return .None }
+        let out: [u8; 40] = [0; 40]
+        let _ = std.slice.copy_from(mut out, bytes)
+        .Some(out)
+    }
+    fn leaf(words: [u64]) -> [u8; 40] {
+        let bytes: Vec<u8> = Vec.with_capacity(8 * words.len())
+        for w in words { bytes.push_u64_le(w) }
+        shake320(bytes)
+    }
+    fn pair(left: [u8; 40], right: [u8; 40]) -> [u8; 40] {
+        let bytes: [u8; 80] = [0; 80]
+        let _ = std.slice.copy_from(mut bytes[..40], left)
+        let _ = std.slice.copy_from(mut bytes[40..], right)
+        shake320(bytes)
+    }
+    fn leaves_x8(rows: [u64], width: u64) -> [[u8; 40]; 8] {
+        let out: [[u8; 40]; 8] = [[0; 40]; 8]
+        for p in 0..4u64 {
+            let (a, b) = hash_rows_x2(rows[2 * p * width..(2 * p + 1) * width], rows[(2 * p + 1) * width..(2 * p + 2) * width])
+            out[2 * p] = a
+            out[2 * p + 1] = b
+        }
+        out
+    }
+    fn pairs_x8(nodes: [[u8; 40]]) -> [[u8; 40]; 8] {
+        let out: [[u8; 40]; 8] = [[0; 40]; 8]
+        for p in 0..4u64 {
+            let (a, b) = hash_nodes_x2(nodes[4 * p..4 * p + 4])
+            out[2 * p] = a
+            out[2 * p + 1] = b
+        }
+        out
+    }
+    fn observe(mut s: Keccak, x: leanvm_verifier.E) { s.absorb(x, TAG_OBSERVE) }
+    fn observe_root(mut s: Keccak, root: [u8; 40]) {
+        let w: [u64; 5] = [0; 5]
+        for i in 0..5u64 { w[i] = std.bytes.load_u64_le(root, 8 * i) }
+        s.absorb(leanvm_verifier.E.new(w[0], w[1], w[2]), TAG_OBSERVE)
+        s.absorb(leanvm_verifier.E.new(w[3], w[4], 0), TAG_OBSERVE)
+    }
+    fn sample(mut s: Keccak) -> leanvm_verifier.E {
+        if s.ground is .Some(challenge) {
+            s.ground = .None
+            return challenge
+        }
+        s.duplex()
+        s.challenge()
+    }
+    fn absorb_nonce(mut s: Keccak, x: leanvm_verifier.E) -> u64 {
+        s.absorb(x, TAG_NONCE)
+        s.duplex()
+        s.ground = .Some(s.challenge())
+        s.state[3]
+    }
+    /// A full block is flushed first, so the nonce can be at any of the four scalar offsets.
+    fn search(mut s: Keccak) -> leanvm_verifier.Search {
+        let template = s.fork()
+        template.absorb(leanvm_verifier.E.ZERO, TAG_NONCE)
+        for i in template.pending..DUPLEX_LANES { template.state[i] = 0 }
+        .Keccak { state: template.state, at: template.pending - 4 }
+    }
+    fn fork(s: Keccak) -> Keccak { Keccak { state: s.state, pending: s.pending, ground: s.ground } }
+}

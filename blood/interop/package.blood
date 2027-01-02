@@ -8,5 +8,8 @@ Package {
         Dep { name: "transcript" }
         Dep { name: "merkle" }
         Dep { name: "leanvm_verifier" }
+        Dep { name: "leanpcs" }
+        Dep { name: "gkr_keccak" }
+        Dep { name: "sdk" }
     ]
 }

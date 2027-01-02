@@ -1,0 +1,189 @@
+/// Client-side proving: leanPCS, the Keccak GKR and the leanSPHINCS circuit. `rust/src/client.rs` runs the same work under
+/// the same names. Times are milliseconds.
+namespace interop.client_bench
+
+priv const MS: u64 = 1_000_000
+
+/// Whether the filter on the command line is a part of a name. A `$` in it stands for the end of the name.
+priv fn selected(prefix: str, parts: [str], suffix: str) -> bool needs { std.sys.Env } {
+    let .Some(filter) = std.sys.Env.arg(1) else { return true }
+    for p in parts { if "${prefix}_$p$suffix$$".contains(filter) { return true } }
+    false
+}
+
+/// Enough rounds for a stable minimum without spending a minute on one line.
+priv fn rounds(log: u64) -> u64 { if log >= 20 { 3 } else if log >= 18 { 5 } else { 9 } }
+
+pub fn run() needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Fs,
+    std.sys.Stdio, std.sys.Env,
+} fails { gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed } {
+    pcs<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>("rate4")?
+    pcs<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>("rate16")?
+    pcs<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>("shake")?
+    for log in [6u64, 8, 10, 12] {
+        gkr<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>("rate4", log)?
+        gkr<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>("rate16", log)?
+        gkr<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>("shake", log)?
+    }
+    sphincs<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>("rate4")?
+    sphincs<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>("rate16")?
+    sphincs<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>("shake")?
+}
+
+/// Commit to `2^n` words, open at one point, verify.
+priv fn pcs<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(suite: str) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Stdio, std.sys.Env,
+} fails { leanvm_verifier.VerifierError, std.sys.IoError } {
+    for n in [16u64, 18, 20] {
+        let prefix = "leanpcs_$suite"
+        if !selected(prefix, ["commit", "open", "verify"], "_$n") { continue }
+        let words = Vec.with_capacity<u64>(1u64 << n)
+        for i in 0..1u64 << n { words.push(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) }
+        let (point, table): (Vec<leanvm_verifier.E>, Vec<leanvm_verifier.E>) = ([], [])
+        for i in 0..n { point.push(leanvm_verifier.E.new(i + 2, i * i, 7)) }
+        for w in words { table.push(leanvm_verifier.E.new(w, 0, 0)) }
+        let (value, runs) = (leanvm_verifier.multilinear_eval(table, point)?, rounds(n))
+        if selected(prefix, ["commit"], "_$n") {
+            let best = std.u64.MAX
+            for _ in 0..runs {
+                let copy = words.clone()
+                let start = std.perf.now_ns()
+                let root = leanpcs.commit<H, S, R>(move copy)?.root()
+                best = std.num.min(best, std.perf.now_ns() - start)
+                let _ = (leanvm_verifier.Duplex.encode<S>(root)[0]).black_box()
+            }
+            interop.bench.report("${prefix}_commit_$n", best, MS)?
+        }
+        if selected(prefix, ["open"], "_$n") {
+            let best = std.u64.MAX
+            for _ in 0..runs {
+                let committed = leanpcs.commit<H, S, R>(words.clone())?
+                let start = std.perf.now_ns()
+                let proof = leanpcs.open<H, S, R>(move committed, point, value)?
+                best = std.num.min(best, std.perf.now_ns() - start)
+                let _ = (proof[0]).black_box()
+            }
+            interop.bench.report("${prefix}_open_$n", best, MS)?
+        }
+        let committed = leanpcs.commit<H, S, R>(words.clone())?
+        let claim = leanpcs.PcsClaim { root: committed.root(), point: point.clone(), value }
+        let proof = leanpcs.open<H, S, R>(move committed, point, value)?
+        if selected(prefix, ["verify"], "_$n") {
+            let best = std.u64.MAX
+            for _ in 0..20u64 {
+                let start = std.perf.now_ns()
+                leanpcs.verify<H, S, R>(claim, proof)?
+                best = std.num.min(best, std.perf.now_ns() - start)
+            }
+            interop.bench.report("${prefix}_verify_$n", best, MS)?
+        }
+        std.sys.Stdio.write_out("${prefix}_bytes_$n ${proof.len()}\n")?
+    }
+}
+
+const LABELS: [str; 6] = ["prove", "verify", "bytes", "preprocess", "prove_indexed", "verify_indexed"]
+
+priv fn gkr<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(suite: str, log: u64) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+    std.sys.Stdio, std.sys.Env,
+} fails { gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError, std.sys.IoError } {
+    let prefix = "gkr_${suite}_${1u64 << log}"
+    if !selected(prefix, LABELS, "") { return }
+    let (circuit, inputs, public) = interop.client.chain(log, 42)?
+    measure<H, S, R>(prefix, if log < 10 { 8u64 } else { 4 }, move circuit, inputs, public)?
+}
+
+priv fn sphincs<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(suite: str) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Fs,
+    std.sys.Stdio, std.sys.Env,
+} fails { gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed } {
+    if !selected("sphincs_$suite", LABELS, "") { return }
+    let (circuit, inputs, public) = interop.client.standard_signature()?
+    measure<H, S, R>("sphincs_$suite", 4, move circuit, inputs, public)?
+}
+
+/// Times of provers are means over the masks of seeds `1..=seeds` of the best of two runs. The masks decide how long the
+/// searches for nonces take, so a minimum over fresh masks would measure luck.
+priv fn measure<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    prefix: str, seeds: u64, move circuit: gkr_keccak.Blueprint, inputs: gkr_keccak.Inputs, public: [u64],
+) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+    std.sys.Stdio, std.sys.Env,
+} fails { gkr_keccak.ProverError, leanvm_verifier.VerifierError, std.sys.IoError } {
+    if selected(prefix, ["prove"], "") {
+        let total = 0u64
+        for seed in 1..=seeds {
+            let best = std.u64.MAX
+            for _ in 0..2u64 {
+                let start = std.perf.now_ns()
+                let proof = provide { interop.client.Seeded(seed) } { circuit.prove<H, S, R>(inputs, public)? }
+                best = std.num.min(best, std.perf.now_ns() - start)
+                let _ = (proof.opening[0]).black_box()
+            }
+            total += best
+        }
+        interop.bench.report("${prefix}_prove", total, seeds * MS)?
+    }
+    if selected(prefix, ["verify", "bytes"], "") {
+        let (proof, best) = (provide { interop.client.Seeded(1) } { circuit.prove<H, S, R>(inputs, public)? }, std.u64.MAX)
+        for _ in 0..20u64 {
+            let start = std.perf.now_ns()
+            circuit.verify<H, S, R>(public, proof)?
+            best = std.num.min(best, std.perf.now_ns() - start)
+        }
+        if selected(prefix, ["verify"], "") { interop.bench.report("${prefix}_verify", best, MS)? }
+        let size = leanvm_verifier.Duplex.encode<S>(proof.root).len() + 24 * proof.stream.len() + proof.opening.len()
+        std.sys.Stdio.write_out("${prefix}_bytes $size\n")?
+    }
+    if selected(prefix, ["preprocess"], "") {
+        let best = std.u64.MAX
+        for _ in 0..2u64 {
+            // Rust's `preprocess` borrows the circuit and copies it inside.
+            let start = std.perf.now_ns()
+            let key = gkr_keccak.Blueprint.preprocess<H, S, R>(circuit.clone())?
+            best = std.num.min(best, std.perf.now_ns() - start)
+            let _ = (key.vk().commitment()[0]).black_box()
+        }
+        interop.bench.report("${prefix}_preprocess", best, MS)?
+    }
+    if !selected(prefix, ["prove_indexed", "verify_indexed", "bytes_indexed"], "") { return }
+    let key = gkr_keccak.Blueprint.preprocess<H, S, R>(move circuit)?
+    if selected(prefix, ["prove_indexed"], "") {
+        let total = 0u64
+        for seed in 1..=seeds {
+            let best = std.u64.MAX
+            for _ in 0..2u64 {
+                let start = std.perf.now_ns()
+                let proof = provide { interop.client.Seeded(seed) } { key.prove_succinct<H, S, R>(inputs, public)? }
+                best = std.num.min(best, std.perf.now_ns() - start)
+                let _ = (proof.proof.opening[0]).black_box()
+            }
+            total += best
+        }
+        interop.bench.report("${prefix}_prove_indexed", total, seeds * MS)?
+    }
+    let (vk, proof) = (key.vk(), provide { interop.client.Seeded(1) } { key.prove_succinct<H, S, R>(inputs, public)? })
+    if selected(prefix, ["verify_indexed"], "") {
+        let best = std.u64.MAX
+        for _ in 0..20u64 {
+            let start = std.perf.now_ns()
+            vk.verify_succinct<H, S, R>(public, proof)?
+            best = std.num.min(best, std.perf.now_ns() - start)
+        }
+        interop.bench.report("${prefix}_verify_indexed", best, MS)?
+    }
+    std.sys.Stdio.write_out("${prefix}_bytes_indexed ${proof.to_bytes<H, S, R>().len()}\n")?
+}

@@ -1,0 +1,521 @@
+/// The reduction of hash calls to one opening: 24 chi sumchecks from the digests back to the inputs, a sumcheck over
+/// the wiring of the application, and sumchecks that leave one point of the table and bind the masks.
+///
+/// Prover and verifier run the same code. A verifier has empty [[Tables]], so the prover's messages are zero and the
+/// [[Channel]] replaces them.
+namespace gkr_keccak
+
+/// `sum_l lanes[l] T_l(point)` for the lanes `T_l` of the table or of a round. `delta` is the part of `value` that the
+/// masks hide.
+priv struct Claim {
+    point: Vec<leanvm_verifier.E>
+    lanes: [leanvm_verifier.E; 32]
+    value: leanvm_verifier.E
+    delta: Vec<Term>
+}
+
+/// Experimental V2 single-commitment proof.
+pub struct Proof<R> {
+    /// Combined commitment.
+    pub root: R
+    /// Extension field messages.
+    pub stream: Vec<leanvm_verifier.E>
+    /// One WHIR opening.
+    pub opening: Vec<u8>
+}
+
+/// What a reduction leaves: the claim, and both ends of its transcript.
+priv struct Reduction<C, R> { claim: leanpcs.PcsClaim<R>, io: C, tables: Tables }
+
+priv fn one() -> leanvm_verifier.E { leanvm_verifier.E.ONE }
+
+priv fn zero() -> leanvm_verifier.E { leanvm_verifier.E.ZERO }
+
+/// The chi outputs of a row of lanes `v`, weighted.
+priv fn chi_value(w: [leanvm_verifier.E], v: [leanvm_verifier.E]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let sum = zero()
+    for i in 0..5u64 {
+        let product = one().add(v[shift(i, 1)]).mul(v[shift(i, 2)])
+        sum = sum.add(w[i].mul(v[i].add(product)))
+    }
+    sum
+}
+
+/// Transpose theta after undoing pi and rho. The next column contributes z + 1.
+priv fn linear_rows(z: [[u64; 3]], alpha: [[u64; 3]; 25]) -> Vec<[[u64; 3]; 25]> {
+    let rows: Vec<[[u64; 3]; 25]> = Vec.filled(64, [ZERO3; 25])
+    let (column, next) = (Vec.filled(64, [ZERO3; 5]), ZERO3)
+    for i in 0..25u64 {
+        let factor = prover_isa.Factor.new(alpha[PI[i]])
+        for half in 0..32u64 {
+            let (a, b) = factor.times(prover_isa.Pair.of(z[2 * half], z[2 * half + 1])).get()
+            for (j, v) in [(2 * half, a), (2 * half + 1, b)] {
+                // Position j is the direct one of k and the next one of k - 1.
+                let k = (j + 64 - ROT[i]) % 64
+                rows[k][i] = add3(rows[k][i], v)
+                column[k][(i + 4) % 5] = add3(column[k][(i + 4) % 5], v)
+                let before = (k + 63) % 64
+                column[before][(i + 1) % 5] = add3(column[before][(i + 1) % 5], v)
+            }
+        }
+    }
+    for k in 0..64u64 { for i in 0..25u64 { rows[k][i] = add3(rows[k][i], column[k][i % 5]) } }
+    rows
+}
+
+/// Cyclic cross-correlation at all offsets. For an odd shift the low bit of the source selects the carry to the next
+/// coordinate.
+priv fn linear_weights(
+    u: [leanvm_verifier.E], p: [leanvm_verifier.E], alpha: [leanvm_verifier.E; 25],
+) -> [leanvm_verifier.E; 25] needs { leanvm_verifier.Trace } {
+    let correlation: Vec<leanvm_verifier.E> = [one()]
+    for down in 1..=u.len() {
+        let (x, y) = (u[u.len() - down], p[u.len() - down])
+        let n = correlation.len()
+        let same = one().add(x).add(y)
+        let carry = y.mul(one().add(x))
+        let no_carry = x.mul(one().add(y))
+        let next = Vec.with_capacity<leanvm_verifier.E>(2 * n)
+        for i in 0..n {
+            next.push(same.mul(correlation[i]))
+            next.push(no_carry.mul(correlation[i]).add(carry.mul(correlation[(i + 1) % n])))
+        }
+        correlation = move next
+    }
+    let (column, weights) = ([zero(); 5], [zero(); 25])
+    for i in 0..25u64 {
+        let c = alpha[PI[i]].mul(correlation[ROT[i]])
+        column[(i + 4) % 5] = column[(i + 4) % 5].add(c)
+        column[(i + 1) % 5] = column[(i + 1) % 5].add(alpha[PI[i]].mul(correlation[(ROT[i] + 1) % 64]))
+        weights[i] = c
+    }
+    for i in 0..25u64 { weights[i] = weights[i].add(column[i % 5]) }
+    weights
+}
+
+/// The digest claim of a prover: the first four outputs of all instances, and the others of the first `extra`.
+priv fn Tables.digest(
+    t: Tables, point: [leanvm_verifier.E], out: [leanvm_verifier.E], extra: u64,
+) -> [u64; 3] needs { std.tasks.Tasks } {
+    let (bits, batch) = (Subsets.new(kernel(leanvm_verifier.limbs_of(point[..6]))), kernel(leanvm_verifier.limbs_of(point[6..])))
+    let (sums, batch_): (Vec<[u64; 3]>, [[u64; 3]]) = (Vec.filled(if extra == 0 { 4 } else { 25 }, ZERO3), batch[..])
+    std.tasks.par_for_chunks_mut(mut sums, 1) { l, mut sums =>
+        let sum = prover_isa.Wide.default()
+        if l < 4 {
+            let words = t.lane(26 + l)
+            for j in 0..words.len() { sum = sum.xor(prover_isa.Wide.product(bits.eval(words[j]), batch_[j])) }
+        } else {
+            for j in 0..extra { sum = sum.xor(prover_isa.Wide.product(bits.eval(t.batch.outputs[j][l]), batch_[j])) }
+        }
+        sums[0] = mul3(sum.reduce(), out[l].limbs())
+    }
+    let sum = ZERO3
+    for s in sums { sum = add3(sum, s) }
+    sum
+}
+
+/// The claims on both ends of the permutations, and the point that chose the output lanes.
+priv struct Ends { output: Claim, input: Claim, lanes: Vec<leanvm_verifier.E> }
+
+/// Draw a claim about the outputs and reduce it to the inputs. All 25 output lanes of the first `extra` instances
+/// count, if there are any.
+pub fn Game.ends<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, n: u64, extra: u64,
+) -> Ends needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let point = g.draw(n)
+    let lanes = g.draw(if extra == 0 { 2 } else { 5 })
+    let out = leanvm_verifier.eq_kernel(lanes)
+    let digest = if g.tables.proving() { g.tables.digest(point, out, extra) } else { ZERO3 }
+    let value = g.masked(DIGEST, [digest])?[0]
+    let (shifted, direct) = ([zero(); 32], [zero(); 32])
+    for i in 0..4u64 { shifted[26 + i] = out[i] }
+    for i in 0..if extra > 0 { 25u64 } else { 4 } { direct[i] = out[i] }
+    let output = Claim {
+        point: point.clone(), lanes: if extra > 0 { direct } else { shifted }, value, delta: block(DIGEST, [one()]),
+    }
+    let input = g.layers(Claim { point: move point, lanes: direct, value, delta: block(DIGEST, [one()]) }, extra)?
+    Ends { output: move output, input: move input, lanes: move lanes }
+}
+
+/// The 24 rounds, last one first.
+priv fn Game.layers<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, move current: Claim, extra: u64,
+) -> Claim needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    // After the first round the lane functional is the transpose of the next linear layer, evaluated at each Boolean
+    // z.
+    let (alpha, chi, proving) = ([zero(); 25], Chi.new(), g.tables.proving())
+    for down in 1..=24u64 {
+        let (r, last) = (24 - down, down == 1)
+        let n = current.point.len()
+        let z = leanvm_verifier.eq_kernel(current.point[..6])
+        let constant = zero()
+        for k in 0..64u64 {
+            if (RC[r] >> k) & 1 == 0 { continue }
+            // Only lane zero carries iota. Its transpose needs the direct term and the two neighbouring columns.
+            if last {
+                constant = constant.add(current.lanes[0].mul(z[k]))
+            } else {
+                constant = constant.add(alpha[0].mul(z[k]))
+                for row in 0..5u64 {
+                    let i = 5 * row
+                    constant = constant.add(alpha[PI[i + 1]].mul(z[(k + ROT[i + 1]) % 64]))
+                    constant = constant.add(alpha[PI[i + 4]].mul(z[(k + ROT[i + 4] + 1) % 64]))
+                }
+            }
+        }
+        if proving {
+            let (bits, mix) = (leanvm_verifier.limbs_of(z), [ZERO3; 25])
+            for i in 0..25u64 { mix[i] = if last { current.lanes[i].limbs() } else { alpha[i].limbs() } }
+            let weights = if last { outer(bits, mix) } else { linear_rows(bits, mix) }
+            let active = if last { extra } else { std.u64.MAX }
+            chi.load(g.tables.batch.intermediates[r], active, leanvm_verifier.limbs_of(current.point[6..]), move weights)
+        }
+        let base = 10 * r
+        g.ledger.pending = current.delta.clone()
+        let sc = g.begin(current.value.add(constant), true)?
+        for _ in 0..n {
+            let c = if proving { chi.round(g.tables.batch.intermediates[r], sc.point, sc.private_claim()) } else { [ZERO3; 3] }
+            let _ = g.round(mut sc, c)?
+        }
+        let rows: Vec<[[u64; 3]; 10]> = Vec.filled(8, [ZERO3; 10])
+        if proving {
+            let five = chi.finish(g.tables.batch.intermediates[r], sc.point)
+            for y in 0..5u64 { rows[y] = five[y] }
+        }
+        for _ in 0..3u64 {
+            let x = g.round(mut sc, lane_row_round(rows))?
+            rows = fold_lane_rows(rows, if proving { x.limbs() } else { ZERO3 })
+        }
+        g.end(sc)
+        let b = g.masked(base, rows[0][..5])?
+        let u = sc.point[..]
+        let y = leanvm_verifier.eq_kernel(u[n..])
+        let w = [zero(); 25]
+        if last {
+            let e = leanvm_verifier.eq_eval(current.point[..6], u[..6])?
+            for i in 0..25u64 { w[i] = current.lanes[i].mul(e) }
+        } else {
+            w = linear_weights(current.point[..6], u[..6], alpha)
+        }
+        let e = leanvm_verifier.eq_eval(current.point[6..], u[6..n])?
+        let weights = [zero(); 5]
+        if last && extra > 0 {
+            let tail = prefix_weight(current.point[6..], u[6..n], extra)
+            for i in 0..5u64 {
+                let sum = zero()
+                for j in 0..5u64 {
+                    let l = 5 * j + i
+                    sum = sum.add(y[j].mul(w[l]).mul(if l < 4 { e } else { tail }))
+                }
+                weights[i] = sum
+            }
+        } else {
+            for i in 0..5u64 {
+                let sum = zero()
+                for j in 0..5u64 { sum = sum.add(y[j].mul(w[5 * j + i])) }
+                weights[i] = e.mul(sum)
+            }
+        }
+        let delta: Vec<Term> = []
+        for i in 0..5u64 {
+            let (j, k, a) = (shift(i, 1), shift(i, 2), weights[i])
+            delta.push(Term { at: base + i, weight: a })
+            delta.push(Term { at: base + k, weight: a.mul(one().add(b[j])) })
+            delta.push(Term { at: base + j, weight: a.mul(b[k]) })
+            delta.push(Term { at: base + 5 + i, weight: a })
+        }
+        g.ledger.finish(sc.claim.add(chi_value(weights, b)), delta)
+        let mix = leanvm_verifier.powers(g.sample(), 5)
+        for i in 0..25u64 { alpha[i] = mix[i % 5].mul(y[i / 5]) }
+        current = Claim { point: u[..n].to_vec(), lanes: [zero(); 32], value: dot(mix, b), delta: block(base, mix) }
+    }
+    g.input_layer(current, alpha)?
+}
+
+/// The products of bit and lane weights.
+priv fn outer(bits: [[u64; 3]], lanes: [[u64; 3]; 25]) -> Vec<[[u64; 3]; 25]> {
+    let rows = Vec.with_capacity<[[u64; 3]; 25]>(bits.len())
+    for e in bits {
+        let row = [ZERO3; 25]
+        for i in 0..25u64 { row[i] = mul3(lanes[i], e) }
+        rows.push(row)
+    }
+    rows
+}
+
+/// The sum of `eq(a, j) eq(b, j)` for `j` below `count`, by a recurrence from the low bit up.
+priv fn prefix_weight(
+    a: [leanvm_verifier.E], b: [leanvm_verifier.E], count: u64,
+) -> leanvm_verifier.E needs { leanvm_verifier.Trace } {
+    let (prefix, all) = (zero(), one())
+    for i in 0..a.len() {
+        let left = one().add(a[i]).mul(one().add(b[i]))
+        prefix = if (count >> i) & 1 == 0 { left.mul(prefix) } else { left.mul(all).add(a[i].mul(b[i]).mul(prefix)) }
+        all = all.mul(one().add(a[i]).add(b[i]))
+    }
+    if count == 1u64 << a.len() { all } else { prefix }
+}
+
+/// The coefficients of a round over two tables whose product is summed.
+priv fn product_round(table: [[u64; 3]], weights: [[u64; 3]]) -> [[u64; 3]; 3] needs { std.tasks.Tasks } {
+    let m = leanvm_verifier.messages(table, weights)
+    [m[0], m[1], ZERO3]
+}
+
+/// Undo the linear layer of the first round, and mix the input lanes.
+priv fn Game.input_layer<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, current: Claim, alpha: [leanvm_verifier.E; 25],
+) -> Claim needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let u = current.point[..]
+    let proving = g.tables.proving()
+    // Bits of 32 lanes, the last seven of them empty.
+    let (lanes, weights): (Vec<[u64; 3]>, Vec<[u64; 3]>) = ([], [])
+    if proving {
+        // Contract the instances of each lane before expanding z.
+        let count = g.tables.batch.inputs.len()
+        let batch = kernel(leanvm_verifier.limbs_of(u[6..]))
+        let bits = lane_bits(g.tables.packed, lane_stride(count), 25, batch)
+        let mix = [ZERO3; 25]
+        for i in 0..25u64 { mix[i] = alpha[i].limbs() }
+        let rows = linear_rows(kernel(leanvm_verifier.limbs_of(u[..6])), mix)
+        for l in 0..32u64 {
+            for z in 0..64u64 {
+                lanes.push(if l < 25 { bits[l][z] } else { ZERO3 })
+                weights.push(if l < 25 { rows[z][l] } else { ZERO3 })
+            }
+        }
+    }
+    g.ledger.pending = current.delta.clone()
+    let sc = g.begin(current.value, false)?
+    for _ in 0..6u64 {
+        let r = g.round(mut sc, if proving { product_round(lanes, weights) } else { [ZERO3; 3] })?
+        if proving {
+            lanes = leanvm_verifier.fold(lanes, r.limbs())
+            weights = leanvm_verifier.fold(weights, r.limbs())
+        }
+    }
+    g.end(sc)
+    if !proving { lanes = Vec.filled(32, ZERO3) }
+    let a = g.masked(240, lanes[..25])?
+    let w = linear_weights(u[..6], sc.point, alpha)
+    g.ledger.finish(sc.claim.add(dot(w, a)), block(240, w))
+    let point = sc.point.clone()
+    for x in u[6..] { point.push(x) }
+    let (mix, out) = (leanvm_verifier.eq_kernel(g.draw(5)[..]), [zero(); 32])
+    for i in 0..25u64 { out[i] = mix[i] }
+    Claim { point: move point, lanes: out, value: dot(out, a), delta: block(240, out[..25]) }
+}
+
+/// Reduce three claims to the 64 bit slices of the table at one point.
+pub fn Game.combine<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
+    mut g: Game<C, S>, claims: [Claim; 3],
+) -> (Vec<leanvm_verifier.E>, Vec<leanvm_verifier.E>) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks,
+} fails { leanvm_verifier.VerifierError } {
+    let log = std.num.max(claims[0].point.len() - 6, 6)
+    let stride = 1u64 << log
+    let words = packed_len(stride)
+    let (sides, proving) = (log2(words), g.tables.proving())
+    let scales = leanvm_verifier.powers(g.sample(), 3)
+    let sum = zero()
+    for i in 0..3u64 { sum = sum.add(claims[i].value.mul(scales[i])) }
+    let z: Vec<Vec<leanvm_verifier.E>> = []
+    for c in claims { z.push(leanvm_verifier.eq_kernel(c.point[..6])) }
+    // Contract the bits and the lanes of each claim. Three pairs of columns are left for the row variables.
+    let (table, weights): (Vec<[u64; 3]>, Vec<[u64; 3]>) = ([], [])
+    let lanes: Vec<[[u64; 3]; 32]> = []
+    if proving {
+        for i in 0..3u64 {
+            let scaled = [ZERO3; 32]
+            for l in 0..32u64 { scaled[l] = mul3(scales[i].limbs(), claims[i].lanes[l].limbs()) }
+            lanes.push(scaled)
+            weights.append_copy(padded(kernel(leanvm_verifier.limbs_of(claims[i].point[6..])), stride))
+        }
+        weights = padded(move weights, 4 * stride)
+        table = contract_lanes(g.tables.packed, stride, z, lanes)
+    }
+    for i in 0..3u64 { add_form(mut g.ledger.pending, claims[i].delta, scales[i]) }
+    let sc = g.begin(sum, false)?
+    let slices: Vec<[[u64; 3]; 64]> = []
+    for i in 0..sides {
+        if proving && i == log {
+            // Expand the lanes again, now that the rows are folded.
+            slices = lane_bits(g.tables.packed, stride, words / stride, kernel(leanvm_verifier.limbs_of(sc.point)))
+            let (next, next_weights) = lane_columns(slices, z, lanes, weights)
+            table = move next
+            weights = move next_weights
+        }
+        let r = g.round(mut sc, if proving { product_round(table, weights) } else { [ZERO3; 3] })?
+        if proving {
+            table = leanvm_verifier.fold(table, r.limbs())
+            weights = leanvm_verifier.fold(weights, r.limbs())
+        }
+    }
+    g.end(sc)
+    let p = move sc.point
+    g.admit(p, stride, words)?
+    let bits: Vec<leanvm_verifier.E> = Vec.filled(64, zero())
+    if proving {
+        let eq = kernel(leanvm_verifier.limbs_of(p[log..]))
+        for b in 0..64u64 {
+            let sum = prover_isa.Wide.default()
+            for l in 0..eq.len() { sum = sum.xor(prover_isa.Wide.product(slices[l][b], eq[l])) }
+            bits[b] = leanvm_verifier.E.from_limbs(sum.reduce())
+        }
+    }
+    if g.io.fits() { g.io.fit_slices(mut g.tables, kernel(leanvm_verifier.limbs_of(p))) }
+    g.send(mut bits)?
+    let select = leanvm_verifier.eq_kernel(p[log..])
+    let value = zero()
+    for i in 0..3u64 {
+        let b = claims[i].point.len() - 6
+        let pad = one()
+        for x in p[b..log] { pad = pad.mul(one().add(x)) }
+        let rows = leanvm_verifier.eq_eval(p[..b], claims[i].point[6..])?
+        value = value.add(scales[i].mul(pad).mul(rows).mul(dot(select, claims[i].lanes)).mul(dot(z[i], bits)))
+    }
+    g.ledger.finish(sc.claim.add(value), [])
+    (move p, move bits)
+}
+
+/// The free cells have to hide all slices: their weights must span E. Only the parity-zero padding takes part.
+/// Evaluate its kernel lazily, with no challenge-indexed tables.
+priv fn Game.admit<C, S>(
+    g: Game<C, S>, p: [leanvm_verifier.E], stride: u64, words: u64,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let free = stride * (if stride >= 256 { 30 } else { 32 })
+    let low = leanvm_verifier.eq_kernel(p[..6])
+    // Keep all six lane bits together for the registered membership graph. Splitting off its last coordinate interns
+    // a sum before the lane checks. At nine variables a kernel would switch to challenge-indexed multiplication
+    // tables. Keep each recorded factor at most eight variables so fixed columns are independent of the proof.
+    let split = if !g.ledger.indexed && p.len() == 12 { 12 } else { std.num.max(11, p.len() - 8) }
+    let (high, top) = (leanvm_verifier.eq_kernel(p[6..split]), leanvm_verifier.eq_kernel(p[split..]))
+    require(p[0].checked_nonzero(), .ZeroChallenge)?
+    // A full-rank subset certifies the entire span. Bound even the rejecting path independently of the number of free
+    // positions.
+    let limit = std.num.min((words - free) / 2, if g.ledger.indexed { 512 } else { words })
+    let span = leanvm_verifier.Span.new()
+    for k in 0..limit {
+        let i = free + 2 * k
+        if span.extend(top[i >> split].mul(high[(i >> 6) % high.len()]).mul(low[i & 63])) { return }
+    }
+    fail .MaskRank
+}
+
+/// Rows per task of [[contract_lanes]].
+const CONTRACT: u64 = 1024
+
+/// For each claim, the sum of the table's lanes with their bits contracted. A fourth column of zeros follows.
+priv fn contract_lanes(
+    packed: [u64], stride: u64, z: [Vec<leanvm_verifier.E>], lanes: [[[u64; 3]; 32]],
+) -> Vec<[u64; 3]> needs { std.tasks.Tasks } {
+    let bits = Vec.with_capacity<Subsets>(3)
+    for e in z { bits.push(Subsets.new(leanvm_verifier.limbs_of(e))) }
+    let (out, size): (Vec<[u64; 3]>, u64) = (Vec.filled(4 * stride, ZERO3), std.num.min(CONTRACT, stride))
+    std.tasks.par_for_chunks_mut(mut out[..3 * stride], size) { k, mut out =>
+        let (i, from) = (k * size / stride, k * size % stride)
+        let sums: Vec<prover_isa.WidePair> = Vec.with_capacity(size / 2)
+        for _ in 0..size / 2 { sums.push(prover_isa.WidePair.zero()) }
+        for l in 0..32u64 {
+            if is_zero(lanes[i][l]) { continue }
+            let (words, w) = (packed[l * stride + from..l * stride + from + size], prover_isa.Pair.of(lanes[i][l], lanes[i][l]))
+            for j in 0..size / 2 {
+                let v = prover_isa.Pair.of(bits[i].eval(words[2 * j]), bits[i].eval(words[2 * j + 1]))
+                sums[j] = sums[j].xor(prover_isa.WidePair.product(v, w))
+            }
+        }
+        for j in 0..size / 2 {
+            let (a, b) = sums[j].reduce().get()
+            out[2 * j] = a
+            out[2 * j + 1] = b
+        }
+    }
+    out
+}
+
+/// The columns of the lane rounds. `rows` holds the row weights of the claims.
+priv fn lane_columns(
+    slices: [[[u64; 3]; 64]], z: [Vec<leanvm_verifier.E>], lanes: [[[u64; 3]; 32]], rows: [[u64; 3]],
+) -> (Vec<[u64; 3]>, Vec<[u64; 3]>) {
+    let (table, weights): (Vec<[u64; 3]>, Vec<[u64; 3]>) = ([], [])
+    for i in 0..3u64 {
+        let bits = leanvm_verifier.limbs_of(z[i])
+        for l in 0..slices.len() {
+            table.push(inner(bits, slices[l]))
+            weights.push(if l < 32 { mul3(rows[i], lanes[i][l]) } else { ZERO3 })
+        }
+    }
+    (padded(move table, 4 * slices.len()), padded(move weights, 4 * slices.len()))
+}
+
+const DOMAIN_GKR_KECCAK: u64 = 0x4c45_414e_0000_0006
+
+/// The words of an element as a source of its own, and the word itself for everyone but a recorder.
+priv fn public_word(word: u64) -> leanvm_verifier.K needs { leanvm_verifier.Trace } {
+    leanvm_verifier.K.new(word).sourced(.Public)
+}
+
+/// Report a root to a recorder.
+priv fn note_root<S: leanvm_verifier.Duplex<R>, R>(root: R) needs { leanvm_verifier.Trace } {
+    if leanvm_verifier.Trace.active() {
+        if leanvm_verifier.Duplex.outer<S>(root) is .Some(d) { leanvm_verifier.Trace.digest(d) }
+    }
+}
+
+priv fn observe_root<S: leanvm_verifier.Duplex<R>, R>(mut sponge: S, root: R) needs { leanvm_verifier.Trace } {
+    sponge.observe_root(root)
+    if leanvm_verifier.Trace.active() { leanvm_verifier.report(sponge.events(true)) }
+}
+
+/// Reduce a membership statement to an opening claim.
+priv fn reduce<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy, C: Channel,
+>(
+    s: Statement, root: R, move io: C, move tables: Tables,
+) -> Reduction<C, R> needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    require(s.depth <= 32, .InvalidCircuitShape)?
+    let n = batch_log(s.depth.to_u64()) + 6
+    let sponge = leanpcs.HashSuite.tagged<H>(DOMAIN_GKR_KECCAK, (2 << 32) | leanpcs.HashSuite.log_inv_rate<H>())
+    if leanvm_verifier.Trace.active() { leanvm_verifier.report(sponge.events(true)) }
+    note_root<S, R>(root)
+    observe_root(mut sponge, root)
+    observe(mut sponge, leanvm_verifier.E.new(s.depth.to_u64(), suffix(s.mode).to_u64(), 16))
+    for digest in [s.root, s.nullifier] {
+        for x in words(digest) { observe(mut sponge, leanvm_verifier.E.from_base(public_word(x))) }
+    }
+    let g = Game { io: move io, tables: move tables, sponge: move sponge, ledger: Ledger.new(false, n + 3) }
+    let ends = g.ends(n, 0)?
+    let wiring = g.membership_wiring(s, n)?
+    let claim = g.conclude(root, [move ends.output, move ends.input, move wiring], membership_triples())?
+    Reduction { claim: move claim, io: move g.io, tables: move g.tables }
+}
+
+/// Combine the claims, and bind the masks to what the messages say about them.
+pub fn Game.conclude<C: Channel, S: leanvm_verifier.Duplex<R>, R: std.Copy>(
+    mut g: Game<C, S>, root: R, claims: [Claim; 3], triples: [[u64; 3]],
+) -> leanpcs.PcsClaim<R> needs { leanvm_verifier.Trace, std.tasks.Tasks } fails { leanvm_verifier.VerifierError } {
+    let n = claims[0].point.len()
+    let (point, slices) = g.combine(claims)?
+    // Large circuits keep the last product masks above the endpoint block.
+    if n > 12 { g.ledger.offset = product_offset(n - 6) }
+    g.products(triples)?
+    g.bind(root, point, slices)?
+}
+
+/// Verify a membership proof. Rejects invalid depths, inconsistent equations and malformed proofs.
+pub fn verify<H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Eq>(
+    s: Statement, proof: Proof<R>,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let out = provide { std.tasks.Tasks.Deterministic } {
+        reduce<H, S, R, Reader>(s, proof.root, Reader { stream: proof.stream.clone(), at: 0 }, Tables.none())?
+    }
+    require(out.io.at == proof.stream.len(), .ProofNotConsumed)?
+    leanpcs.verify<H, S, R>(recorded(move out.claim), proof.opening)?
+}
+
+/// A claim as new sources of a recorder, constrained to be equal.
+priv fn recorded<R>(move claim: leanpcs.PcsClaim<R>) -> leanpcs.PcsClaim<R> needs { leanvm_verifier.Trace } {
+    for i in 0..claim.point.len() { claim.point[i] = claim.point[i].claimed() }
+    claim.value = claim.value.claimed()
+    claim
+}

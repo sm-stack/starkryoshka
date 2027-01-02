@@ -1,0 +1,434 @@
+/// Circuit proofs: applications, adversarial traces, layouts, and indexed proofs with pinned bytes.
+namespace gkr_keccak
+
+priv fn push_all(mut out: Vec<u64>, more: [u64]) { for x in more { out.push(x) } }
+
+/// A prover refused an honest statement.
+@derive(Copy)
+priv enum Missing { Value }
+
+priv struct Example { bp: Blueprint, inputs: Inputs, public: Vec<u64> }
+
+/// The hash of up to 16 words.
+priv fn hashed(mode: KeccakMode, parts: [[u64]]) -> [u64; 4] {
+    let input: Vec<u64> = []
+    for p in parts { push_all(mut input, p) }
+    hash_words(mode, input)
+}
+
+priv fn name_word(name: [u8; 8]) -> u64 { std.bytes.load_u64_le(name, 0) }
+
+/// The preimage of a note: tag, key, amount and nonce.
+priv fn note(key: [u64; 4], amount: u64, nonce: u64) -> Vec<u64> {
+    let out = [name_word(b"note/v1_")]
+    push_all(mut out, key)
+    out.push(amount)
+    push_all(mut out, [nonce; 4])
+    out
+}
+
+/// A membership statement, or a spend of 100 into two notes and a fee.
+priv fn example(spend: bool, depth: u64, mode: KeccakMode, amounts: [u64; 3]) -> Example fails { BuildError } {
+    let (inputs, public) = (Inputs { words: [], bits: [] }, [0u64; 4].to_vec())
+    let (owner, root, nullifier) = ([42u64; 4], [0u64; 4], [0u64; 4])
+    if spend {
+        let leaf = note(owner, 100, 32)
+        push_all(mut inputs.words, leaf[1..])
+        let key = hashed(mode, [[name_word(b"owner/v1")], owner])
+        for i in 0..4u64 { leaf[1 + i] = key[i] }
+        root = hash_words(mode, leaf)
+        nullifier = hashed(mode, [[name_word(b"null/v1_")], owner, root])
+    } else {
+        push_all(mut inputs.words, owner)
+        root = hashed(mode, [words(domain(false)), owner])
+        nullifier = hashed(mode, [words(domain(true)), owner])
+    }
+    for i in 0..depth {
+        let (sibling, bit) = ([i + 1; 4], i % 3 == 0)
+        push_all(mut inputs.words, sibling)
+        inputs.bits.push(bit)
+        root = hash_words(mode, if bit { pair(sibling, root) } else { pair(root, sibling) })
+    }
+    public = root.to_vec()
+    push_all(mut public, nullifier)
+    if !spend { return Example { bp: merkle_membership(depth, mode)?, inputs: move inputs, public: move public } }
+    for output in [note([7; 4], amounts[0], 8), note([9; 4], amounts[1], 10)] {
+        push_all(mut inputs.words, output[1..])
+        push_all(mut public, hash_words(mode, output))
+    }
+    public.push(amounts[2])
+    Example { bp: shielded_spend(depth, mode)?, inputs: move inputs, public: move public }
+}
+
+/// A proof with a fixed seed. None if the prover refuses.
+priv fn circuit_proof<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    bp: Blueprint, inputs: Inputs, public: [u64], seed: u8,
+) -> Option<Proof<R>> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} {
+    let .Some(batch) = circuit_batch(bp, inputs, public) else { return .None }
+    proof_of<H, S, R>(bp, public, move batch, seed)
+}
+
+priv fn proof_of<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable,
+>(
+    bp: Blueprint, public: [u64], move batch: KeccakBatch, seed: u8,
+) -> Option<Proof<R>> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} {
+    match try build_circuit<H, S, R>(bp, public, move batch, [seed; 32]) {
+        .Ok(p) => .Some(move p)
+        .Err(_) => .None
+    }
+}
+
+priv fn rate4(bp: Blueprint, inputs: Inputs, public: [u64]) -> Option<Proof<transcript.poseidon2.Digest>> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} {
+    circuit_proof<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bp, inputs, public, 5)
+}
+
+priv fn accepts(bp: Blueprint, public: [u64], proof: Proof<transcript.poseidon2.Digest>) -> bool needs { leanvm_verifier.Trace } {
+    (try bp.verify<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, proof)) is .Ok(_)
+}
+
+priv fn check_applications(spend: bool, depth: u64, mode: KeccakMode) needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.test.Asserts,
+} fails { BuildError, Missing } {
+    let x = example(spend, depth, mode, [60, 37, 3])?
+    assert x.bp.eval_native(x.inputs, x.public)
+    let .Some(proof) = rate4(x.bp, x.inputs, x.public) else { fail Missing.Value }
+    assert accepts(x.bp, x.public, proof)
+    let other = example(spend, depth, if mode is .Keccak256 { .Shake256_320 } else { .Keccak256 }, [60, 37, 3])?
+    assert !accepts(other.bp, x.public, proof)
+    x.inputs.words[0] ^= 1
+    assert rate4(x.bp, x.inputs, x.public) is .None
+    x.inputs.words[0] ^= 1
+    if depth > 0 {
+        x.inputs.bits[3] = !x.inputs.bits[3]
+        assert rate4(x.bp, x.inputs, x.public) is .None
+        x.inputs.bits[3] = !x.inputs.bits[3]
+    }
+    for k in 0..(x.public.len() + 3) / 4 {
+        let bad = x.public.clone()
+        bad[4 * k] ^= 1
+        assert !x.bp.eval_native(x.inputs, bad)
+        assert !accepts(x.bp, bad, proof)
+    }
+}
+
+test "applications" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        for spend in [false, true] {
+            check_applications(spend, 32, .Keccak256)?
+            check_applications(spend, 0, .Shake256_320)?
+        }
+        // Recompute both commitments, so only the balance relation fails.
+        for amounts in [[std.u64.MAX, 98, 3], [std.u64.MAX, 0, 101], [60, 36, 3]] {
+            let x = example(true, 32, .Keccak256, amounts)?
+            assert !x.bp.eval_native(x.inputs, x.public)
+            assert rate4(x.bp, x.inputs, x.public) is .None
+        }
+    }
+}
+
+/// A word whose 25-fold state goes through one full permutation, with a public last output.
+priv fn raw_output(word: u64) -> Example fails { BuildError } {
+    let c = CircuitBuilder.new()
+    let output = c.keccak_f1600([c.private_word64(); 25])
+    let public = c.public_word64()
+    c.assert_eq_word64(output[24], public)
+    let state = [word; 25]
+    transcript.keccak_f1600(mut state)
+    Example { bp: c.compile()?, inputs: Inputs { words: [word], bits: [] }, public: [state[24]] }
+}
+
+test "full outputs" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        let x = raw_output(3)?
+        let .Some(proof) = rate4(x.bp, x.inputs, x.public) else {
+            fail Missing.Value
+        }
+        assert accepts(x.bp, x.public, proof)
+        x.public[0] ^= 1
+        assert !accepts(x.bp, x.public, proof)
+    }
+}
+
+priv fn inputs_of(words: [u64], bits: [bool]) -> Inputs { Inputs { words: words.to_vec(), bits: bits.to_vec() } }
+
+test "carry constraints without the native check" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        let c = CircuitBuilder.new()
+        let (x, y) = (c.private_word64(), c.private_word64())
+        let sum = c.checked_add64(x, y)
+        let expected = c.public_word64()
+        c.assert_eq_word64(sum, expected)
+        let bp = c.compile()?
+        for values in [[std.u64.MAX, 1, 0, std.u64.MAX - 1, std.u64.MAX], [1, 1, 0, 0, 1], [0, 0, 1, 1, 0]] {
+            let rows = Vec.filled(64, [0u64; 25])
+            for i in 0..5u64 { rows[0][i] = values[i] }
+            rows[0][5] = values[2]
+            let .Some(batch) = KeccakBatch.trace(move rows) else { fail Missing.Value }
+            assert proof_of<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+                bp, [values[2]], move batch, 3) is .None
+        }
+    }
+}
+
+test "comparison and oversized programs" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        assert (try compile_ops([.Hash { mode: .Keccak256, input: Vec.filled(17, 0u64) }], 1)) is .Err(_)
+        let c = CircuitBuilder.new()
+        let (x, y) = (c.private_word64(), c.public_word64())
+        c.assert_le64(x, y)
+        let bp = c.compile()?
+        let w = inputs_of([1], [])
+        assert !bp.eval_native(w, [0])
+        let .Some(proof) = circuit_proof<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(bp, w, [std.u64.MAX], 5) else {
+            fail Missing.Value
+        }
+        bp.verify<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>([std.u64.MAX], proof)?
+        // A word of another builder.
+        let foreign = CircuitBuilder.new()
+        let _ = foreign.keccak256([x])
+        assert (try foreign.compile()) is .Err(_)
+        let long = CircuitBuilder.new()
+        let word = long.private_word64()
+        let _ = long.keccak256([word; 17])
+        assert (try long.compile()) is .Ok(_)
+        let large = CircuitBuilder.new()
+        for _ in 0..65537u64 { let _ = large.keccak256([]) }
+        assert (try large.compile()) is .Err(_)
+    }
+}
+
+/// Swapping the operands of an equality leaves the transposed constraints identical. Only the transcript key
+/// distinguishes these descriptions.
+priv fn padded_hash(reverse: bool) -> Blueprint fails { BuildError } {
+    let c = CircuitBuilder.new()
+    let input = c.private_word64()
+    let full = c.shake256_320_trunc32([input; 16])
+    let digest = c.keccak256(full)
+    let public = c.public_digest()
+    if reverse { c.assert_eq_digest(public, digest) } else { c.assert_eq_digest(digest, public) }
+    c.compile()?
+}
+
+test "key binding and full block padding" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        let (a, b) = (padded_hash(false)?, padded_hash(true)?)
+        assert a.verifying_key() == padded_hash(false)?.verifying_key()
+        assert a.verifying_key() != b.verifying_key()
+        let (w, p) = (inputs_of([99], []), hash_words(.Keccak256, hash_words(.Shake256_320, [99; 16])))
+        assert b.eval_native(w, p)
+        let .Some(proof) = circuit_proof<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(a, w, p, 5) else {
+            fail Missing.Value
+        }
+        a.verify<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(p, proof)?
+        assert (try b.verify<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(p, proof)) is .Err(_)
+    }
+}
+
+/// `2^log` empty hashes.
+priv fn empty_hashes(log: u64) -> Blueprint fails { BuildError } {
+    let c = CircuitBuilder.new()
+    for _ in 0..1u64 << log { let _ = c.keccak256([]) }
+    c.compile()?
+}
+
+@timeout(ms: 120000)
+test "dynamic layouts" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        let (none, sizes): (Inputs, [u64; 11]) = (inputs_of([], []), [16, 17, 17, 18, 18, 19, 20, 21, 22, 23, 24])
+        for log in 6..=MAX_LOG_BATCH {
+            let bp = empty_hashes(log)?
+            assert bp.batch_size() == 1u64 << log
+            assert bp.committed_n() == sizes[log - 6]
+            let .Some(proof) = rate4(bp, none, []) else { fail Missing.Value }
+            assert accepts(bp, [], proof)
+        }
+    }
+}
+
+test "extended arithmetic and sponge" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        let c = CircuitBuilder.new()
+        let (a, b) = (c.private_word96(), c.private_word96())
+        let sum = c.checked_add96(a, b)
+        let expected = c.public_word96()
+        c.assert_eq_word96(sum, expected)
+        c.assert_le96(a, sum)
+        for x in c.shake256_320([a.words()[0]; 34]) {
+            let y = c.public_word64()
+            c.assert_eq_word64(x, y)
+        }
+        let bp = c.compile()?
+        let (w, p) = (inputs_of([std.u64.MAX, 2, 1, 0], []), [0u64, 3].to_vec())
+        let digest = leanpcs.shake320([255u8; 272])
+        for i in 0..5u64 { p.push(std.bytes.load_u64_le(digest, 8 * i)) }
+        assert bp.eval_native(w, p)
+        let .Some(proof) = rate4(bp, w, p) else { fail Missing.Value }
+        assert accepts(bp, p, proof)
+        w.words[1] = 0xffff_ffff
+        p[1] = 0
+        assert !bp.eval_native(w, p)
+        w.words[1] = 1 << 32
+        assert !bp.eval_native(w, p)
+    }
+}
+
+/// The root over eight leaves.
+priv fn tree_root(leaves: [[u64; 4]; 8]) -> [u64; 4] {
+    let row = leaves.to_vec()
+    while row.len() > 1 {
+        let next: Vec<[u64; 4]> = []
+        for i in 0..row.len() / 2 { next.push(hash_words(.Keccak256, pair(row[2 * i], row[2 * i + 1]))) }
+        row = move next
+    }
+    row[0]
+}
+
+test "frontier carry and close" {
+    let c = CircuitBuilder.new()
+    let f = [c.private_digest(), c.private_digest(), c.private_digest()]
+    let (leaf, count) = (c.private_digest(), c.public_word64())
+    let before = c.merkle_frontier_root(.Keccak256, f, count)
+    let old = c.public_digest()
+    c.assert_eq_digest(before, old)
+    let next = c.merkle_frontier_append(.Keccak256, mut f, count, leaf)
+    let after = c.merkle_frontier_root(.Keccak256, f, next)
+    let expected = c.public_digest()
+    c.assert_eq_digest(after, expected)
+    let bp = c.compile()?
+    let c = CircuitBuilder.new()
+    let f = [c.private_digest(), c.private_digest(), c.private_digest()]
+    let (leaf, count) = (c.private_digest(), c.public_word64())
+    let end = c.merkle_frontier_close(.Keccak256, f, count, leaf)
+    let want = c.public_digest()
+    c.assert_eq_digest(end, want)
+    let close = c.compile()?
+    let (nodes, leaves) = ([[0u64; 4]; 3], [[0u64; 4]; 8])
+    for j in 0..8u64 {
+        let (node, inputs, public) = ([j + 1; 4], inputs_of([], []), [j].to_vec())
+        for n in nodes { push_all(mut inputs.words, n) }
+        push_all(mut inputs.words, node)
+        push_all(mut public, tree_root(leaves))
+        leaves[j] = node
+        push_all(mut public, tree_root(leaves))
+        assert bp.eval_native(inputs, public) == (j < 7)
+        if j == 7 {
+            let closed = [7u64].to_vec()
+            push_all(mut closed, tree_root(leaves))
+            assert close.eval_native(inputs, closed)
+            break
+        }
+        let depth = (~j).trailing_zeros()
+        for d in 0..depth { node = hash_words(.Keccak256, pair(nodes[d], node)) }
+        nodes[depth] = node
+    }
+}
+
+test "unsigned comparison and select" {
+    let c = CircuitBuilder.new()
+    let (a, b) = (c.private_word96(), c.private_word96())
+    let flag = c.private_bit()
+    let selected = c.select_word96(flag, a, b)
+    let expected = c.public_word96()
+    c.assert_eq_word96(selected, expected)
+    c.assert_le96(a, b)
+    let bp = c.compile()?
+    let cases: [[u64; 2]; 5] = [[0, 0], [1, 0], [std.u64.MAX, 0], [0, 1], [std.u64.MAX, 0xffff_ffff]]
+    for a in cases {
+        for b in cases {
+            for flag in [false, true] {
+                let w = inputs_of([a[0], a[1], b[0], b[1]], [flag])
+                assert bp.eval_native(w, if flag { b } else { a }) == (a[1] < b[1] || (a[1] == b[1] && a[0] <= b[0]))
+            }
+        }
+    }
+}
+
+test "selections share the addition row" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        let c = CircuitBuilder.new()
+        for _ in 0..63u64 { let _ = c.keccak256([]) }
+        let (a, b) = (c.private_word64(), c.private_word64())
+        let sum = c.checked_add64(a, b)
+        let (t, u) = (c.private_bit(), c.private_bit())
+        for _ in 0..4u64 {
+            let (x, y) = (c.select_word64(t, a, sum), c.select_word64(u, b, sum))
+            c.assert_eq_word64(x, sum)
+            c.assert_eq_word64(y, b)
+        }
+        let bp = c.compile()?
+        assert bp.batch_size() == 64
+        let inputs = inputs_of([5, 8], [true, false])
+        let .Some(batch) = circuit_batch(bp, inputs, []) else { fail Missing.Value }
+        // Recompute the full trace after corrupting a delta under a false selector. Only the placement equation can
+        // detect this change.
+        let rows: Vec<[u64; 25]> = []
+        for row in batch.table {
+            let out: [u64; 25] = [0; 25]
+            for i in 0..25u64 { out[i] = row[i] }
+            rows.push(out)
+        }
+        rows[63][14] ^= 1
+        let .Some(traced) = KeccakBatch.trace(move rows) else { fail Missing.Value }
+        let bad = move traced
+        for j in 0..64u64 { for l in [25u64, 30, 31] { bad.table[j][l] = batch.table[j][l] } }
+        let .Some(proof) = proof_of<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bp, [], move batch, 41) else {
+            fail Missing.Value
+        }
+        assert accepts(bp, [], proof)
+        assert proof_of<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bp, [], move bad, 41) is .None
+    }
+}
+
+/// The root of a frontier of two zero leaves, or its commitment to the count.
+priv fn frontier(bound: bool) -> Blueprint fails { BuildError } {
+    let c = CircuitBuilder.new()
+    let slots = [c.const_digest([0; 32]); 2]
+    let count = c.public_word64()
+    let root = if bound {
+        c.merkle_frontier_root_bound(.Keccak256, slots, count)
+    } else {
+        c.merkle_frontier_root(.Keccak256, slots, count)
+    }
+    let expected = c.public_digest()
+    c.assert_eq_digest(root, expected)
+    c.compile()?
+}
+
+test "frontier commitment authenticates occupancy" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu } {
+        // Inserting a zero leaf leaves the raw root unchanged.
+        let (w, empty) = (inputs_of([], []), hash_words(.Keccak256, [0; 8]))
+        let (root, raw) = (hash_words(.Keccak256, pair(empty, empty)), frontier(false)?)
+        for count in 0..2u64 {
+            let public = [count].to_vec()
+            push_all(mut public, root)
+            let .Some(proof) = rate4(raw, w, public) else { fail Missing.Value }
+            assert accepts(raw, public, proof)
+        }
+        let (bound, publics): (Blueprint, Vec<Vec<u64>>) = (frontier(true)?, [])
+        for count in 0..2u64 {
+            let public = [count].to_vec()
+            push_all(mut public, hashed(.Keccak256, [[name_word(b"front/v1")], root, [count]]))
+            publics.push(move public)
+        }
+        let .Some(proof) = rate4(bound, w, publics[0]) else { fail Missing.Value }
+        assert accepts(bound, publics[0], proof)
+        let mixed = publics[0].clone()
+        mixed[0] = 1
+        assert !accepts(bound, mixed, proof)
+        assert rate4(bound, w, mixed) is .None
+        let .Some(forged) = circuit_batch(bound, w, publics[1]) else { fail Missing.Value }
+        assert proof_of<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(bound, mixed, move forged, 7) is .None
+    }
+}

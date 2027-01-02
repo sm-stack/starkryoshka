@@ -1,0 +1,409 @@
+/// Client proofs with fixed randomness, and deterministic vectors of the client packages.
+/// `rust/src/client_proofs.rs` has the same halves, and writes the same bytes.
+namespace interop.client
+
+priv const SPEND_DEPTH: u64 = 8
+
+/// The same bytes for every draw, in place of fresh masks. Inputs here are synthetic.
+pub layer Seeded(seed: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let rng = interop.vectors.Rng { state: seed }
+        let out = Vec.with_capacity<u8>(n)
+        for _ in 0..n { out.push((rng.next() & 0xff).to_u8()) }
+        out
+    }
+}
+
+/// The circuits behind the records: a transfer, 64 chained hashes and the verifier of leanSPHINCS.
+pub struct Circuits { priv items: Vec<gkr_keccak.Blueprint> }
+
+const NAMES: [str; 3] = ["spend", "chain", "sphincs"]
+
+pub fn Circuits.load() -> Circuits needs { std.sys.Fs } fails { gkr_keccak.BuildError, std.sys.IoError, std.Malformed } {
+    let (signature, _, _) = standard_signature()?
+    let (chained, _, _) = chain(6, 42)?
+    Circuits { items: [gkr_keccak.shielded_spend(SPEND_DEPTH, .Keccak256)?, move chained, move signature] }
+}
+
+/// For records of other packages.
+pub fn Circuits.none() -> Circuits { Circuits { items: [] } }
+
+/// A chain of `2^log` permutations from the private word `start` to a public one.
+pub fn chain(log: u64, start: u64) -> (gkr_keccak.Blueprint, gkr_keccak.Inputs, Vec<u64>) fails { gkr_keccak.BuildError } {
+    let c = gkr_keccak.CircuitBuilder.new()
+    let word = c.private_word64()
+    let value = start
+    for _ in 0..1u64 << log {
+        word = c.keccak256([word])[0]
+        value = sdk.common.keccak([value])[0]
+    }
+    let expected = c.public_word64()
+    c.assert_eq_word64(word, expected)
+    (gkr_keccak.CircuitBuilder.compile(move c)?, gkr_keccak.Inputs { words: [start], bits: [] }, [value])
+}
+
+/// The leanSPHINCS:160-v1 verifier as a circuit, with upstream's known signature.
+pub fn standard_signature() -> (gkr_keccak.Blueprint, gkr_keccak.Inputs, Vec<u64>) needs { std.sys.Fs } fails {
+    gkr_keccak.BuildError, std.sys.IoError, std.Malformed,
+} {
+    let (c, p) = (gkr_keccak.CircuitBuilder.new(), gkr_keccak.LeanSphincsParams.STANDARD)
+    let key = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let message = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let wires: Vec<gkr_keccak.Word64> = []
+    for _ in 0..(p.signature_bytes() + 7) / 8 { wires.push(c.private_word64()) }
+    gkr_keccak.verify_lean_sphincs(mut c, p, key, message, wires)
+    let (public, words) = sdk.common.sample_signature()?
+    (gkr_keccak.CircuitBuilder.compile(move c)?, gkr_keccak.Inputs { words, bits: [] }, move public)
+}
+
+priv fn le(words: [u64]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8 * words.len())
+    for w in words { out.push_u64_le(w) }
+    out
+}
+
+priv fn integers(bytes: [u8]) -> Option<Vec<u64>> {
+    if bytes.len() % 8 != 0 { return .None }
+    .Some(sdk.common.words(bytes))
+}
+
+priv fn element(mut rng: interop.vectors.Rng) -> leanvm_verifier.E {
+    let a = rng.next()
+    let b = rng.next()
+    leanvm_verifier.E.new(a, b, rng.next())
+}
+
+priv fn elements(mut rng: interop.vectors.Rng, n: u64) -> Vec<leanvm_verifier.E> {
+    let out: Vec<leanvm_verifier.E> = []
+    for _ in 0..n { out.push(element(mut rng)) }
+    out
+}
+
+priv fn integers_of(mut rng: interop.vectors.Rng, n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    for _ in 0..n { out.push(rng.next()) }
+    out
+}
+
+priv fn four(mut rng: interop.vectors.Rng) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = rng.next() }
+    out
+}
+
+priv fn evaluate(words: [u64], point: [leanvm_verifier.E]) -> leanvm_verifier.E needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let table = Vec.with_capacity<leanvm_verifier.E>(words.len())
+    for w in words { table.push(leanvm_verifier.E.new(w, 0, 0)) }
+    leanvm_verifier.multilinear_eval(table, point)?
+}
+
+priv fn secret(mut rng: interop.vectors.Rng, depth: u64) -> gkr_keccak.Secret {
+    let out = gkr_keccak.Secret { secret: rng.digest().bytes, siblings: [], path_bits: [] }
+    for _ in 0..depth { out.siblings.push(rng.digest().bytes) }
+    for _ in 0..depth { out.path_bits.push(rng.next() & 1 == 1) }
+    out
+}
+
+priv fn statement_bytes(s: gkr_keccak.Statement) -> Vec<u8> {
+    let out = s.root[..].to_vec()
+    out.push_bytes(s.nullifier)
+    out.push(s.depth)
+    out.push(if s.mode is .Shake256_320 { 1 } else { 0 })
+    out
+}
+
+priv fn mode(i: u64) -> gkr_keccak.KeccakMode { if i == 0 { .Keccak256 } else { .Shake256_320 } }
+
+priv fn note(owner: [u64; 4], amount: u64, salt: [u64; 4]) -> [u64; 4] {
+    sdk.common.keccak(sdk.common.joined([sdk.common.words(b"note/v1_")[..], owner[..], [amount][..], salt[..]]))
+}
+
+/// Inputs of a random transfer.
+priv fn transfer(mut rng: interop.vectors.Rng) -> (gkr_keccak.Inputs, Vec<u64>) {
+    let secret = four(mut rng)
+    let salt = four(mut rng)
+    let owner = sdk.common.keccak(sdk.common.joined([sdk.common.words(b"owner/v1")[..], secret[..]]))
+    let amounts: [u64; 3] = [0; 3]
+    for i in 0..3u64 { amounts[i] = four(mut rng)[0] >> 8 }
+    let total = amounts[0] + amounts[1] + amounts[2]
+    let root = note(owner, total, salt)
+    let nullifier = sdk.common.keccak(sdk.common.joined([sdk.common.words(b"null/v1_")[..], secret[..], root[..]]))
+    let words = sdk.common.joined([secret[..], [total][..], salt[..]])
+    for _ in 0..SPEND_DEPTH {
+        let sibling = four(mut rng)
+        words.append_copy(sibling[..].to_vec())
+        root = sdk.common.keccak(sdk.common.joined([root[..], sibling[..]]))
+    }
+    let public = sdk.common.joined([root[..], nullifier[..]])
+    for i in 0..2u64 {
+        let recipient = four(mut rng)
+        let nonce = four(mut rng)
+        words.append_copy(sdk.common.joined([recipient[..], [amounts[i]][..], nonce[..]]))
+        public.append_copy(note(recipient, amounts[i], nonce)[..].to_vec())
+    }
+    public.push(amounts[2])
+    (gkr_keccak.Inputs { words, bits: Vec.filled(SPEND_DEPTH, false) }, move public)
+}
+
+/// Proofs of every kind in every suite.
+pub fn prove(seed: u64, circuits: Circuits) -> str needs {
+    std.tasks.Tasks, std.sys.Fs, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed } {
+    let (out, rng) = ("", interop.vectors.Rng { state: seed ^ 0x636c_6965_6e74 })
+    provide { leanvm_verifier.Trace.Off, Seeded(seed) } {
+        suite<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut out, "rate4", mut rng, circuits)?
+        suite<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut out, "rate16", mut rng, circuits)?
+        suite<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(mut out, "shake", mut rng, circuits)?
+    }
+    out
+}
+
+/// What a suite of the SDK gives for a circuit: the parts of a direct proof, and the encodings of a key and a proof.
+priv struct Proofs { root: Vec<u8>, stream: Vec<u8>, opening: Vec<u8>, key: Vec<u8>, indexed: Vec<u8> }
+
+priv fn proofs(suite: str, circuit: gkr_keccak.Blueprint, inputs: gkr_keccak.Inputs, public: [u64]) -> Proofs needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    match suite {
+        "rate4" => {
+            let (p, key) = (sdk.Poseidon2Rate4.prove(circuit, inputs, public)?, sdk.Poseidon2Rate4.preprocess(circuit.clone())?)
+            let indexed = sdk.Poseidon2Rate4.prove_succinct(key, inputs, public)?
+            Proofs {
+                root: leanvm_verifier.Duplex.encode<leanvm_verifier.Sponge>(p.root), stream: flat(p.stream), opening: p.opening.clone(),
+                key: sdk.Poseidon2Rate4.encode_key(key.vk()), indexed: sdk.Poseidon2Rate4.encode_proof(indexed),
+            }
+        }
+        "rate16" => {
+            let (p, key) = (sdk.Poseidon2Goldilocks.prove(circuit, inputs, public)?, sdk.Poseidon2Goldilocks.preprocess(circuit.clone())?)
+            let indexed = sdk.Poseidon2Goldilocks.prove_succinct(key, inputs, public)?
+            Proofs {
+                root: leanvm_verifier.Duplex.encode<leanvm_verifier.Sponge>(p.root), stream: flat(p.stream), opening: p.opening.clone(),
+                key: sdk.Poseidon2Goldilocks.encode_key(key.vk()), indexed: sdk.Poseidon2Goldilocks.encode_proof(indexed),
+            }
+        }
+        _ => {
+            let (p, key) = (sdk.Shake256_320.prove(circuit, inputs, public)?, sdk.Shake256_320.preprocess(circuit.clone())?)
+            let indexed = sdk.Shake256_320.prove_succinct(key, inputs, public)?
+            Proofs {
+                root: leanvm_verifier.Duplex.encode<leanpcs.Keccak>(p.root), stream: flat(p.stream), opening: p.opening.clone(),
+                key: sdk.Shake256_320.encode_key(key.vk()), indexed: sdk.Shake256_320.encode_proof(indexed),
+            }
+        }
+    }
+}
+
+priv fn flat(stream: [leanvm_verifier.E]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(24 * stream.len())
+    for x in stream { out.push_bytes(x.to_bytes()) }
+    out
+}
+
+priv fn suite<
+    H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable,
+    R: std.Copy + std.Storable + std.Shareable + std.Portable + std.Eq,
+>(
+    mut out: str, name: str, mut rng: interop.vectors.Rng, circuits: Circuits,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, leanvm_verifier.Trace, std.sys.Random,
+} fails { gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed } {
+    let first = integers_of(mut rng, 1 << 16)
+    let second = integers_of(mut rng, 1 << 16)
+    let at = elements(mut rng, 16)
+    let other_at = elements(mut rng, 16)
+    let committed = leanpcs.commit<H, S, R>(first.clone())?
+    let claim = leanpcs.PcsClaim { root: committed.root(), value: evaluate(first, at)?, point: move at }
+    let proof = leanpcs.open<H, S, R>(move committed, claim.point, claim.value)?
+    interop.exchange.record(mut out, "leanpcs.$name", [claim.encode<S, R>()?, proof])
+    let value = evaluate(second, other_at)?
+    let public = leanpcs.PublicTable.new<H, S, R>(move second)?
+    let other = leanpcs.PcsClaim { root: public.root(), point: move other_at, value }
+    let paired = leanpcs.open_batched<H, S, R>(leanpcs.commit<H, S, R>(move first)?, public, claim, other)?
+    interop.exchange.record(mut out, "leanpcs.paired.$name", [claim.encode<S, R>()?, other.encode<S, R>()?, paired.bytes])
+
+    for i in 0..2u64 {
+        let w = secret(mut rng, 5 + i)
+        let .Some(s) = gkr_keccak.GkrKeccakMembership.statement(mode(i), w) else { fail .InvalidCircuitShape }
+        let p = gkr_keccak.prove<H, S, R>(s, w)?
+        interop.exchange.record(mut out, "gkr.membership.$name", [
+            statement_bytes(s), leanvm_verifier.Duplex.encode<S>(p.root), flat(p.stream), p.opening,
+        ])
+    }
+    let (_, signature, signed) = standard_signature()?
+    let (_, chained, end) = chain(6, rng.next())?
+    let (spent, moved) = transfer(mut rng)
+    let (inputs, publics): (Vec<gkr_keccak.Inputs>, Vec<Vec<u64>>) = ([move spent, move chained, move signature], [move moved, move end, move signed])
+    for i in 0..3u64 {
+        let (p, statement) = (proofs(name, circuits.items[i], inputs[i], publics[i])?, le(publics[i]))
+        interop.exchange.record(mut out, "gkr.${NAMES[i]}.$name", [statement, p.root, p.stream, p.opening])
+        interop.exchange.record(mut out, "gkr.indexed.$name", [p.key, statement, p.indexed])
+    }
+}
+
+/// Whether a record of this module holds. None for a malformed one.
+pub fn holds(kind: str, f: [Vec<u8>], circuits: Circuits) -> Option<bool> {
+    let parts = std.text.split(kind, ".")
+    provide { leanvm_verifier.Trace.Off } {
+        match parts[parts.len() - 1] {
+            "rate4" => holds_in<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+                kind[..kind.len() - 6], f, circuits, { c, p, x => (try sdk.Poseidon2Rate4.verify(c, p, x)).is_ok() }) { vk, p, x =>
+                let checked = try {
+                    let key = sdk.Poseidon2Rate4.decode_key(vk)?
+                    sdk.Poseidon2Rate4.verify_succinct(key, p, sdk.Poseidon2Rate4.decode_proof(x)?)?
+                }
+                checked.is_ok()
+            }
+            "rate16" => holds_in<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+                kind[..kind.len() - 7], f, circuits, { c, p, x => (try sdk.Poseidon2Goldilocks.verify(c, p, x)).is_ok() }) { vk, p, x =>
+                let checked = try {
+                    let key = sdk.Poseidon2Goldilocks.decode_key(vk)?
+                    sdk.Poseidon2Goldilocks.verify_succinct(key, p, sdk.Poseidon2Goldilocks.decode_proof(x)?)?
+                }
+                checked.is_ok()
+            }
+            "shake" => holds_in<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(
+                kind[..kind.len() - 6], f, circuits, { c, p, x => (try sdk.Shake256_320.verify(c, p, x)).is_ok() }) { vk, p, x =>
+                let checked = try {
+                    let key = sdk.Shake256_320.decode_key(vk)?
+                    sdk.Shake256_320.verify_succinct(key, p, sdk.Shake256_320.decode_proof(x)?)?
+                }
+                checked.is_ok()
+            }
+            _ => .None
+        }
+    }
+}
+
+priv fn holds_in<H: leanpcs.HashSuite<S, R>, S: leanvm_verifier.Duplex<R> + std.Storable, R: std.Copy + std.Storable + std.Eq>(
+    kind: str, f: [Vec<u8>], circuits: Circuits,
+    verify: (gkr_keccak.Blueprint, [u64], gkr_keccak.Proof<R>) -> bool, indexed: ([u8], [u64], [u8]) -> bool,
+) -> Option<bool> needs { leanvm_verifier.Trace } {
+    if kind == "leanpcs" && f.len() == 2 {
+        let claim = claim_of<S, R>(f[0])?
+        return .Some((try leanpcs.verify<H, S, R>(claim, f[1])).is_ok())
+    }
+    if kind == "leanpcs.paired" && f.len() == 3 {
+        let (a, b) = (claim_of<S, R>(f[0])?, claim_of<S, R>(f[1])?)
+        return .Some((try leanpcs.verify_batched<H, S, R>(a, b, f[2])).is_ok())
+    }
+    if kind == "gkr.indexed" && f.len() == 3 { return .Some(indexed(f[0], integers(f[1])?, f[2])) }
+    if f.len() != 4 { return .None }
+    let proof = gkr_keccak.Proof {
+        root: leanvm_verifier.Duplex.decode<S>(f[1])?, stream: interop.leanvm.scalars(f[2])?, opening: f[3].clone(),
+    }
+    if kind == "gkr.membership" {
+        if f[0].len() != 66 || f[0][65] > 1 { return .None }
+        let s = gkr_keccak.Statement { root: [0; 32], nullifier: [0; 32], depth: f[0][64], mode: mode(f[0][65].to_u64()) }
+        let _ = std.slice.copy_from(mut s.root, f[0][..32])
+        let _ = std.slice.copy_from(mut s.nullifier, f[0][32..64])
+        return .Some((try gkr_keccak.verify<H, S, R>(s, proof)).is_ok())
+    }
+    for i in 0..circuits.items.len() {
+        if kind == "gkr.${NAMES[i]}" { return .Some(verify(circuits.items[i], integers(f[0])?, proof)) }
+    }
+    .None
+}
+
+priv fn claim_of<S: leanvm_verifier.Duplex<R>, R>(bytes: [u8]) -> Option<leanpcs.PcsClaim<R>> {
+    match try leanpcs.PcsClaim.decode<S, R>(bytes) {
+        .Ok(c) => .Some(move c)
+        .Err(_) => .None
+    }
+}
+
+/// One line per record, with the SHAKE256-320 digest of every field.
+pub fn digests(text: str) -> str {
+    let out = ""
+    for line in std.text.lines(text) {
+        let parts = std.text.split(line, " ")
+        out.push(parts[0])
+        for field in parts[1..] {
+            out.push(" ")
+            interop.vectors.push_hex(mut out, leanpcs.shake320(std.bytes.of_str(field)))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Deterministic results of the client packages.
+pub fn vectors(mut out: str, circuits: Circuits) needs { std.tasks.Tasks, leanvm_verifier.Accelerator } fails {
+    leanvm_verifier.VerifierError, gkr_keccak.BuildError,
+} {
+    provide { leanvm_verifier.Trace.Off } {
+        schedules<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut out, "rate4")?
+        schedules<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut out, "rate16")?
+        schedules<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(mut out, "shake")?
+        let rng = interop.vectors.Rng { state: 0x636c_6965_6e74 }
+        for len in [0u64, 1, 135, 136, 137, 300] {
+            let bytes: Vec<u8> = []
+            for _ in 0..len { bytes.push((rng.next() & 0xff).to_u8()) }
+            let all = leanpcs.shake320(bytes)[..].to_vec()
+            all.push_bytes(leanpcs.h40(b"leanPCS-claim", bytes))
+            all.push_bytes(leanpcs.sponge_block(bytes, 1)[..32])
+            interop.vectors.line(mut out, "leanpcs.hashes.$len", all)
+        }
+        statements<leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut out, "rate4", mut rng)?
+        statements<leanpcs.Keccak, [u8; 40]>(mut out, "shake", mut rng)?
+        for depth in [0u64, 1, 2, 7, 32] {
+            for i in 0..2u64 {
+                let .Some(s) = gkr_keccak.GkrKeccakMembership.statement(mode(i), secret(mut rng, depth)) else { fail .InvalidCircuitShape }
+                interop.vectors.line(mut out, "gkr.statement.$depth.$i", statement_bytes(s))
+            }
+        }
+        for len in [0u64, 1, 13, 14, 40] {
+            interop.vectors.line(mut out, "gkr.public_hash.$len", gkr_keccak.blueprint_keccak_hash(integers_of(mut rng, len)))
+        }
+        for depth in [0u64, 1, 5, 32] {
+            for i in 0..2u64 {
+                blueprint(mut out, "membership.$depth.$i", gkr_keccak.merkle_membership(depth, mode(i))?)
+                blueprint(mut out, "spend.$depth.$i", gkr_keccak.shielded_spend(depth, mode(i))?)
+            }
+        }
+        for log in [6u64, 8, 10, 13] {
+            let (circuit, _, _) = chain(log, 42)?
+            blueprint(mut out, "chain.$log", circuit)
+        }
+        for i in 0..3u64 {
+            let name = NAMES[i]
+            interop.vectors.line(mut out, "gkr.index.$name.rate4", sdk.Poseidon2Rate4.encode_key(sdk.Poseidon2Rate4.preprocess(circuits.items[i].clone())?.vk()))
+            interop.vectors.line(mut out, "gkr.index.$name.rate16", sdk.Poseidon2Goldilocks.encode_key(sdk.Poseidon2Goldilocks.preprocess(circuits.items[i].clone())?.vk()))
+            interop.vectors.line(mut out, "gkr.index.$name.shake", sdk.Shake256_320.encode_key(sdk.Shake256_320.preprocess(circuits.items[i].clone())?.vk()))
+        }
+        blueprint(mut out, "sphincs", circuits.items[2])
+    }
+}
+
+priv fn schedules<H: leanpcs.HashSuite<S, R>, S, R>(
+    mut out: str, name: str,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError } {
+    let all: Vec<u64> = []
+    for n in 16..=32u64 {
+        let c = leanpcs.schedule<H, S, R>(n)?
+        for part in [c.folds[..], c.queries[..], c.log_inv_rates[..]] {
+            all.push(part.len())
+            for x in part { all.push(x) }
+        }
+        for x in c.fold_grind { all.push(x.to_u64()) }
+    }
+    interop.vectors.hashed(mut out, "leanpcs.schedules.$name", le(all))
+}
+
+priv fn statements<S: leanvm_verifier.Duplex<R>, R: std.Copy + std.Storable>(
+    mut out: str, name: str, mut rng: interop.vectors.Rng,
+) fails { leanvm_verifier.VerifierError } {
+    let claims: Vec<leanpcs.PcsClaim<R>> = []
+    for n in 16..32u64 {
+        let root = leanvm_verifier.Duplex.leaf<S>(Vec.filled(64, rng.next()))
+        let point = elements(mut rng, n)
+        claims.push(leanpcs.PcsClaim { root, point, value: element(mut rng) })
+    }
+    for count in [1u64, 2, 16] {
+        interop.vectors.line(mut out, "leanpcs.statement.$name.$count", leanpcs.pcs_statement<S, R>(claims[..count])?)
+    }
+}
+
+priv fn blueprint(mut out: str, name: str, circuit: gkr_keccak.Blueprint) {
+    let bytes = circuit.verifying_key()[..].to_vec()
+    bytes.push_bytes(le([circuit.batch_size(), circuit.permutations(), circuit.committed_n()]))
+    interop.vectors.line(mut out, "gkr.blueprint.$name", bytes)
+}
