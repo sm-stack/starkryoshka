@@ -1,0 +1,248 @@
+/// `Checks`: which cells and points each program constrains.
+namespace rvm.aggregate
+
+// The mode is a function of the policy of the verified proof. The fixed core verifies `Policy.SHRINK_N20`.
+test "only aggregation policies have the checks" {
+    for policy in [rvm.Policy.BRIDGE_N22, rvm.Policy.SHRINK_N20, rvm.Policy.CORE_SHRINK_N19, PAIR] {
+        assert rvm.recursion.Checks.of_shrink(policy) == .Legacy
+    }
+    for policy in [rvm.Policy.AGG_BRIDGE_N22, rvm.Policy.AGG_SHRINK_N20] {
+        assert rvm.recursion.Checks.of_shrink(policy) == .Powers
+    }
+}
+
+/// Result of the first gate that squares each cell.
+fn squares_of(c: rvm.Circuit) -> Map<rvm.Var, rvm.Var> {
+    let out: Map<rvm.Var, rvm.Var> = Map.new()
+    for g in c.gates { if g[0] == g[1] && g[2] == rvm.Var.ZERO && !out.contains(g[0]) { out.insert(g[0], g[3]) } }
+    out
+}
+
+/// Results of the squarings that start with `x`, up to the last one.
+fn squarings(squares: Map<rvm.Var, rvm.Var>, x: rvm.Var) -> Vec<rvm.Var> {
+    let (out, last): (Vec<rvm.Var>, rvm.Var) = ([], x)
+    while squares.get_cloned(last) is .Some(y) {
+        out.push(y)
+        last = y
+    }
+    out
+}
+
+/// Cells of one region whose squarings start there.
+fn starts(c: rvm.Circuit, area: rvm.Region) -> Set<rvm.Var> {
+    let out: Set<rvm.Var> = Set.new()
+    for g in c.gates { if g[0] == g[1] && g[2] == rvm.Var.ZERO && g[0].area() == area { out.insert(g[0]) } }
+    out
+}
+
+/// Cells that an arithmetic row reads. A fold reads its roots too, but only the limbs that the tree has.
+fn cells_read(c: rvm.Circuit) -> Set<rvm.Var> {
+    let out: Set<rvm.Var> = Set.new()
+    for d in c.digit_rows { out.insert(d.input) }
+    for g in c.gates { for v in g { out.insert(v) } }
+    for d in c.dots { for v in d { out.insert(v) } }
+    for s in c.sboxes { for v in s { out.insert(v) } }
+    for e in c.equalities { for v in e { out.insert(v) } }
+    out
+}
+
+/// Cells that the native verifier decodes as base elements, from the circuit without the checks: what no arithmetic row reads,
+/// except for three limbs of a digest, and the first value of both tables.
+fn decoded(c: rvm.Circuit) -> Set<rvm.Var> {
+    let (out, skipped): (Set<rvm.Var>, Set<rvm.Var>) = (Set.new(), cells_read(c))
+    for folds in c.folds {
+        for f in folds {
+            for r in f.roots { if r is .Some(r) { if r.area() == .TapeIn { skipped.insert(r) } } }
+        }
+    }
+    for i in 0..4 * c.blocks.len() {
+        let v = rvm.Var.new(.TapeIn, i)
+        if !skipped.contains(v) { out.insert(v) }
+    }
+    for r in c.folds[0][0].roots { if r is .Some(r) { out.insert(r.at(2)) } }
+    out
+}
+
+/// Points out of the domain with the exponents of their filter, as the verifier of `whir` has them.
+fn exponents(p: whir.WhirParams) -> Vec<(u64, u64)> {
+    let (domain, degree, out): (u64, u64, Vec<(u64, u64)>) = (p.log_degree.to_u64() + p.log_inv_rate.to_u64(), p.log_degree.to_u64(), [])
+    let (folds, shrinks) = (p.folding_factors.list(), p.domain_shrink.list())
+    for i in 0..folds.len() - 1 {
+        degree -= folds[i].to_u64()
+        domain -= shrinks[i].to_u64()
+        out.push((degree, domain))
+    }
+    out
+}
+
+/// A program of one mode without a proof.
+fn blank_shrink<M: rvm.Air>(checks: rvm.recursion.Checks, key: rvm.Key<M>) -> rvm.Circuit fails { rvm.RvmError } {
+    let blank = rvm.recursion.ProofReader.blank()
+    let (_, c) = rvm.recursion.shrink_with(checks, key, public_of(.Aggregate, 1), mut blank)?
+    c
+}
+
+/// Cells of the transcript that a gate compares with the sum of a dot row.
+fn compared(c: rvm.Circuit) -> Set<rvm.Var> {
+    let (out, sums): (Set<rvm.Var>, Set<rvm.Var>) = (Set.new(), Set.new())
+    for d in c.dots { sums.insert(d[7]) }
+    // Another mode moves the cells of the heap.
+    for g in c.gates {
+        if g[1] == rvm.Var.ONE && g[2] == rvm.Var.ZERO && sums.contains(g[3]) && g[0].area() == .TapeIn { out.insert(g[0]) }
+    }
+    out
+}
+
+fn same(a: Set<rvm.Var>, b: Set<rvm.Var>) -> bool { a.len() == b.len() && a.is_subset(b) }
+
+/// How often gates and dot rows name each cell.
+fn uses_of(c: rvm.Circuit) -> Map<rvm.Var, u64> {
+    let out: Map<rvm.Var, u64> = Map.new()
+    for g in c.gates { for v in g { out.insert(v, (out.get_cloned(v) ?? 0) + 1) } }
+    for d in c.dots { for v in d { out.insert(v, (out.get_cloned(v) ?? 0) + 1) } }
+    out
+}
+
+fn check_modes<M: rvm.Air>(key: rvm.Key<M>, points: [(u64, u64)]) needs { std.test.Asserts } fails { rvm.RvmError } {
+    let p = key.policy.schedule()?
+    assert exponents(p) == points.to_vec()
+    let (legacy, rows, powers) = (blank_shrink(.Legacy, key)?, blank_shrink(.Digits, key)?, blank_shrink(.Powers, key)?)
+    let (expected, rounds) = (decoded(legacy), p.num_queries.list().len())
+    // Roots, first values, later roots and nonces.
+    assert expected.len() == 2 + 2 + (rounds - 1) + rounds
+    // The program digest and the key in the statement of the only transcript.
+    for i in 4..13u64 { if i != 8 { expected.insert(rvm.Var.new(.TapeIn, i)) } }
+
+    // The relation squares some of the openings.
+    let old = starts(legacy, .TapeIn)
+    assert same(starts(rows, .TapeIn), old)
+    assert same(starts(powers, .TapeIn).difference(old), expected)
+    let (squares, gates) = (squares_of(powers), Set.new<(rvm.Var, rvm.Var)>())
+    for g in powers.gates { if g[1] == rvm.Var.ONE && g[2] == rvm.Var.ZERO { gates.insert((g[0], g[3])) } }
+    for x in expected.items_view() {
+        let list = squarings(squares, x)
+        assert list.len() == 64
+        assert gates.contains((list[31], list[63]))
+    }
+    // Three digit rows each, and a gate that compares the cell.
+    assert rows.digit_rows.len() == legacy.digit_rows.len() + 3 * expected.len()
+    assert powers.digit_rows.len() == legacy.digit_rows.len()
+    assert same(compared(rows).difference(compared(legacy)), expected)
+
+    // The points, in the order of their rounds. `eta` is squared as well.
+    for c in [rows, powers] {
+        let new = starts(c, .TapeOut).difference(starts(legacy, .TapeOut)).items()
+        new.sort()
+        assert new.len() == points.len()
+        let (squares, uses) = (squares_of(c), uses_of(c))
+        for k in 0..points.len() {
+            let ((degree, domain), list) = (points[k], squarings(squares, new[k]))
+            assert list.len() == domain
+            // The result of a gate, two inputs of the next, and the filter.
+            for i in 0..domain {
+                let others = if i + 1 < domain { 3u64 } else { 1 }
+                let filtered = if i + 1 == degree || i + 1 == domain { 1u64 } else { 0 }
+                assert (uses.get_cloned(list[i]) ?? 0) == others + filtered
+            }
+        }
+    }
+}
+
+// Every cell that the native verifier decodes is constrained and no other, in the programs of the pinned keys and with both
+// kinds of check.
+@timeout(ms: 120_000)
+test "the checks cover what the native verifier decodes" {
+    check_modes(Aggregate.KEY, [(18, 24), (14, 22), (10, 20)])?
+    check_modes(Aggregate4.KEY, [(18, 24), (14, 22), (10, 20)])?
+    check_modes(Child.key(digest(2, 2, 2, 2)), [(16, 26), (12, 24)])?
+}
+
+/// Whether the filter refuses a point.
+fn filtered(point: field.Ef, degree: u64, domain: u64) -> bool needs { std.test.Asserts, std.tasks.Tasks } fails { rvm.RvmError } {
+    let c = small_circuit()
+    let v = c.witness(point)
+    rvm.recursion.Checks.Powers.outside(mut c, v, degree, domain)
+    let (rows, l) = complete_small(c)?
+    for r in rows { assert r >= l.gates_start() && r < l.memory_start() }
+    !rows.is_empty()
+}
+
+// The filter refuses both sets and nothing next to them.
+@timeout(ms: 120_000)
+test "points in the domain are rejected" {
+    provide { std.tasks.PoolTasks } {
+        let shift = field.Fp.COSET_SHIFT
+        for (degree, domain) in [(3u64, 7u64), (10, 20), (16, 26)] {
+            let (root, next) = (rvm.subgroup(degree), rvm.subgroup(degree + 1))
+            let (coset, wider) = (rvm.subgroup(domain), rvm.subgroup(domain + 1))
+            for x in [field.Fp.ONE, root, root.pow(5), shift, shift.mul(coset), shift.mul(coset.pow(77)), shift.mul(root)] {
+                assert filtered(field.Ef.from_base(x), degree, domain)?
+            }
+            for x in [field.Fp.ZERO, next, coset, shift.mul(wider), shift.mul(shift).mul(coset), shift.inv() ?? field.Fp.ZERO] {
+                assert !filtered(field.Ef.from_base(x), degree, domain)?
+            }
+            assert !filtered(rvm.U, degree, domain)?
+            assert !filtered(rvm.ext(5), degree, domain)?
+        }
+        // The legacy mode has no filter.
+        let c = rvm.Circuit.new([field.Fp.ZERO; 9])
+        rvm.recursion.Checks.Legacy.outside(mut c, rvm.Var.ONE, 3, 7)
+        assert c.gates.len() == 0
+    }
+}
+
+// A real proof passes in every mode. With another limb in a cell that the native verifier decodes, an arithmetic row fails in the
+// two strict modes and none in the legacy one, for all cells that only a hash reads.
+@timeout(ms: 300_000)
+test "other limbs in a proof are rejected" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let (p, first, cells): (Proved, Set<rvm.Var>, Vec<rvm.Var>) = (prove_child(5, public_of(.Zisk, 1))?, Set.new(), [])
+        for checks in [rvm.recursion.Checks.Legacy, rvm.recursion.Checks.Digits, rvm.recursion.Checks.Powers] {
+            let reader = rvm.recursion.ProofReader.new(p.bytes)
+            let (outer, honest) = rvm.recursion.shrink_with(checks, p.key, p.public, mut reader)?
+            if checks == .Legacy {
+                cells = decoded(honest).items()
+                for r in honest.folds[0][0].roots { if r is .Some(r) { first.insert(r.at(2)) } }
+            }
+            // Two last lanes of roots and two first values, a later root, and two nonces.
+            assert cells.len() == 7 && first.len() == 2
+            let .Some(f) = honest.clone().finish(8) else { fail rvm.RvmError.Statement }
+            assert rvm.failing_rows(f.trace(), outer)?.is_empty()
+            for cell in cells {
+                for limb in 1..3u64 {
+                    let (c, value) = (honest.clone(), honest.get(cell))
+                    value.c[limb] = value.c[limb].add(field.Fp.ONE)
+                    c.forge(cell, value)
+                    let .Some(f) = c.finish(8) else { fail rvm.RvmError.Statement }
+                    let (l, rows) = (f.layout, rvm.failing_rows(f.trace(), outer)?)
+                    assert !rows.is_empty()
+                    let noticed = std.slice.any(rows, { r => r >= l.digits_start() && r < l.memory_start() })
+                    assert noticed == (checks != .Legacy || first.contains(cell))
+                }
+            }
+        }
+    }
+}
+
+// The children of an aggregate have the checks whatever their policy is.
+@timeout(ms: 120_000)
+test "aggregates check their children" {
+    let (policy, layout) = (rvm.Policy.AGG_SHRINK_N20, rvm.Layout.SHRINK_N20)
+    let c = circuit(policy, layout, public_of(.Aggregate, 1), [Child.blank(), Child.blank()])?
+    let (p, queries) = (policy.schedule()?, 0u64)
+    for q in p.num_queries.list() { queries += q.to_u64() }
+    let rounds = p.num_queries.list().len()
+    // `leaf` checks nine cells of each child and the zkVM has one row.
+    let single = queries + rounds + 3 * (4 + (rounds - 1) + rounds)
+    assert c.digit_rows.len() == 2 * (single + 3 * 13 + 1)
+
+    for (checks, digits) in [(rvm.recursion.Checks.Digits, single), (.Legacy, queries + rounds)] {
+        let (c, blank) = (rvm.Circuit.new([field.Fp.ZERO; 9]), rvm.recursion.ProofReader.blank())
+        let key = Child.key(transcript.poseidon2.Digest.ZERO)
+        rvm.recursion.verify(mut c, checks, layout, p, key.description()?, key.program, [field.Fp.ZERO; 9], mut blank)
+        assert c.digit_rows.len() == digits
+    }
+    assert 4 * (rvm.digits.MIN + rvm.digits.FLAGS) + 2 * rvm.digits.MIN >= 64
+}

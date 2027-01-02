@@ -1,0 +1,450 @@
+/// Walk the tables of an indexed program by bus address. Equal values, above all zeros, must not hide an input that was
+/// dropped or used twice.
+namespace rvm.gkr_keccak
+
+/// The tables of an execution and the first row of each cell.
+struct Wired { e: rvm.leanvm.Execution, base: rvm.late.BaseTables, starts: Vec<u64> }
+
+/// Items that a walk uses one by one.
+struct Steps { all: Vec<u64>, at: u64 }
+
+fn Steps.next(mut s: Steps) -> u64 fails { rvm.RvmError } {
+    if s.at == s.all.len() { fail .Statement }
+    s.at += 1
+    s.all[s.at - 1]
+}
+
+fn Steps.is_done(s: Steps) -> bool { s.at == s.all.len() }
+
+/// The address of a port.
+fn port_at(row: u64, slot: u64) -> u64 { 16 * row + slot + 1 }
+
+fn Wired.fixed(t: Wired, row: u64, col: u64) -> u64 { t.base.fixed[col * t.e.height + row].to_u64() }
+
+fn Wired.value(t: Wired, row: u64, col: u64) -> u64 { t.base.main[col * t.e.height + row].to_u64() }
+
+/// The first row with this selector.
+fn Wired.first(t: Wired, op: u64) -> u64 fails { rvm.RvmError } {
+    let rows = t.rows(op)
+    rows.next()?
+}
+
+/// All rows with this selector.
+fn Wired.rows(t: Wired, op: u64) -> Steps {
+    let all: Vec<u64> = []
+    for r in 0..t.base.rows { if t.fixed(r, op) == 1 { all.push(r) } }
+    Steps { all: move all, at: 0 }
+}
+
+fn Wired.word(t: Wired, row: u64) -> u64 {
+    let out = 0u64
+    for j in 0..64u64 { out |= t.value(row, j) << j }
+    out
+}
+
+/// The row of every word of this kind of input.
+fn Wired.sources(t: Wired, kind: leanvm_verifier.Input) -> Steps {
+    let all: Vec<u64> = []
+    for id in 0..t.e.w.cells.len() {
+        if t.e.w.cells[id].input == .Some(kind) { for j in 0..t.e.w.cells[id].width { all.push(t.starts[id] + j) } }
+    }
+    Steps { all: move all, at: 0 }
+}
+
+/// Check cells, wires and checks.
+fn Wired.of(move e: rvm.leanvm.Execution) -> Wired needs { std.test.Asserts, std.tasks.Tasks } fails { rvm.RvmError } {
+    let base = e.compile(false)?
+    let (t, at) = (Wired { e: move e, base: move base, starts: [] }, 0u64)
+    for id in 0..t.e.w.cells.len() {
+        t.starts.push(at)
+        let cell = t.e.w.cells[id]
+        if cell.carries is .Some(carry) {
+            for _ in 0..(carry.len() + 23) / 24 {
+                assert t.fixed(at, rvm.leanvm.NODE) == 1
+                at += 1
+            }
+        } else {
+            for j in 0..cell.width {
+                assert t.fixed(at, rvm.leanvm.SOURCE) == 1 && t.word(at) == cell.word[j]
+                at += 1
+            }
+        }
+        assert t.fixed(at - 1, 12) == id + 1
+    }
+    let (wires, checks) = (t.e.w.wires.len(), t.e.w.checks.len())
+    for i in 0..wires {
+        let (edge, r, col) = (t.e.w.wires[i], at + i / 4, 3 * (i % 4))
+        assert t.fixed(r, rvm.leanvm.WIRE) == 1
+        assert t.fixed(r, col) == edge.left + 1
+        assert t.fixed(r, col + 1) == if edge.right is .Some(v) { v + 1 } else { 0 }
+        assert t.fixed(r, col + 2) == edge.output + 1 + rvm.leanvm.WEIGHT
+    }
+    at += (wires + 3) / 4
+    for i in 0..checks {
+        let ((x, y), r, j) = (t.e.w.checks[i], at + i / 4, i % 4)
+        assert t.fixed(r, rvm.leanvm.WIRE) == 1 && t.fixed(r, 36 + j) == 1
+        assert t.fixed(r, 3 * j) == x + 1 && t.fixed(r, 3 * j + 1) == y + 1
+    }
+    assert t.rows(rvm.leanvm.WIRE).all.len() == (wires + 3) / 4 + (checks + 3) / 4
+    t
+}
+
+/// Two inputs of six bytes and their packed outputs take the slots 0..14.
+fn Wired.check_pack(t: Wired, start: u64, byte: u64, source: u64) needs { std.test.Asserts } {
+    let (r, col) = (start + byte / 12, byte % 12 + byte % 12 / 6)
+    assert t.fixed(r, rvm.leanvm.PACK) == 1 && t.fixed(r, col) == source && t.fixed(r, 16 + col) == 1
+}
+
+/// The sponge of a leaf absorbs six packed rows with each permutation, fewer in the last block. Gives the row that adds the
+/// last input to its output.
+fn Wired.check_leaf(t: Wired, start: u64, sources: [u64]) -> u64 needs { std.test.Asserts } {
+    let (at, from) = (start, 0u64)
+    while from < sources.len() {
+        let n = std.num.min(9, sources.len() - from)
+        for i in 0..n { for j in 0..8u64 { t.check_pack(at, 8 * i + j, port_at(sources[from + i], j)) } }
+        let perm = at + (8 * n + 11) / 12
+        assert t.fixed(perm, rvm.leanvm.P2) == 1
+        for k in 0..(8 * n + 5) / 6 { assert t.fixed(perm, k) == port_at(at + k / 2, 6 + 7 * (k % 2)) }
+        if at != start { for j in 12..16u64 { assert t.fixed(perm, j) == port_at(at - 1, j) } }
+        at = perm + 3
+        from += n
+    }
+    assert t.fixed(at, rvm.leanvm.ADD) == 1
+    at
+}
+
+/// The hash of the public words, up to the row after it.
+fn Wired.check_statement(t: Wired, public: [u64], hash: PublicHash) -> u64 needs { std.test.Asserts } fails { rvm.RvmError } {
+    let words = t.sources(.Public).all
+    assert words.len() == public.len()
+    for i in 0..words.len() { assert t.word(words[i]) == public[i] }
+    if hash == .Keccak256 { return t.check_keccak(words)? }
+    let pack = t.first(rvm.leanvm.PACK)?
+    for j in 0..8u64 { assert t.fixed(pack - 3, 32 + j) == (STATEMENT_TAG >> (8 * j)) & 0xff }
+    assert t.fixed(pack - 1, 32) == public.len() + 1
+    let sources: Vec<u64> = [pack - 3]
+    for r in words { sources.push(r) }
+    let (feed, rows) = (t.check_leaf(pack, sources), t.rows(rvm.leanvm.PUBLIC).all)
+    // The public value is the canonical digest, not the words.
+    assert rows.len() == 4
+    for i in 0..4u64 {
+        let r = rows[i]
+        assert t.fixed(r - 1, rvm.leanvm.CANON) == 1 && t.fixed(r - 1, 8) == port_at(feed, 8 + i) && t.fixed(r, 32 + i) == 1
+        for j in 0..8u64 { assert t.fixed(r, j) == port_at(r - 1, 7 - j) && t.value(r, j) == t.e.pvh[8 * i + j].to_u64() }
+    }
+    rows[3] + 1
+}
+
+/// The output port of byte `i` of a permutation that ends before row `end`. Chi has eight rows for each pair of lanes.
+fn Wired.chi_port(t: Wired, end: u64, i: u64) -> u64 needs { std.test.Asserts } {
+    let r = end - 104 + 8 * (i / 16) + i % 8
+    assert t.fixed(r, rvm.leanvm.CHI) == 1
+    port_at(r, 4 * (i / 8 % 2) + 3)
+}
+
+/// Every absorbed byte is a fixed constant or the port of a public source. The first block goes to the parity rows, the
+/// others through theta.
+fn Wired.check_keccak(t: Wired, words: [u64]) -> u64 needs { std.test.Asserts } fails { rvm.RvmError } {
+    let (round, data): (u64, Vec<u64>) = (t.first(rvm.leanvm.PARITY)?, [])
+    for i in 0..32u64 {
+        let r = round - 6 + i / 8
+        assert t.fixed(r, rvm.leanvm.FIXED) == 1 && t.fixed(r, 32 + i % 8) == gkr_keccak.BLUEPRINT_KECCAK_DOMAIN[i].to_u64()
+        data.push(port_at(r, i % 8))
+    }
+    for r in words {
+        assert t.fixed(r, rvm.leanvm.SOURCE) == 1
+        for j in 0..8u64 { data.push(port_at(r, j)) }
+    }
+    // Whole words leave at least eight bytes of padding.
+    assert t.fixed(round - 2, rvm.leanvm.FIXED) == 1 && t.fixed(round - 2, 32) == 1
+    assert t.fixed(round - 1, rvm.leanvm.FIXED) == 1 && t.fixed(round - 1, 32) == 128
+    let zero = t.fixed(round, 4)
+    assert (zero - 1) % 16 == 0 && t.fixed((zero - 1) / 16, rvm.leanvm.FIXED) == 1 && t.fixed((zero - 1) / 16, 32) == 0
+    data.push(port_at(round - 2, 0))
+    while data.len() % 136 != 135 { data.push(zero) }
+    data.push(port_at(round - 1, 0))
+    let (blocks, rows) = (data.len() / 136, t.rows(rvm.leanvm.PUBLIC).all)
+    // Parity, theta, rotations and chi of one permutation.
+    let permutation: u64 = 24 * (40 + 25 * (8 + 4) + 13 * 8)
+    assert rows.len() == 4 && t.rows(rvm.leanvm.PARITY).all.len() == blocks * 24 * 40
+    assert rows[0] - round == blocks * permutation + (blocks - 1) * 136
+    let start = round
+    for n in 0..blocks {
+        let state: Vec<u64> = Vec.filled(200, zero)
+        if n == 0 {
+            for i in 0..136u64 { state[i] = data[i] }
+        } else {
+            for i in 0..200u64 { state[i] = t.chi_port(start, i) }
+            for i in 0..136u64 {
+                let (r, inputs) = (start + i, [state[i], data[136 * n + i], zero, zero])
+                assert t.fixed(r, rvm.leanvm.THETA) == 1
+                for c in 0..4u64 { assert t.fixed(r, c) == inputs[c] && t.fixed(r, 16 + c) == 1 }
+                state[i] = port_at(r, 4)
+            }
+            start += 136
+        }
+        for i in 0..200u64 {
+            let (lane, r) = (i / 8, start + 8 * (i / 8 % 5) + i % 8)
+            assert t.fixed(r, rvm.leanvm.PARITY) == 1 && t.fixed(r, lane / 5) == state[i] && t.fixed(r, 16 + lane / 5) == 1
+        }
+        start += permutation
+    }
+    for i in 0..4u64 {
+        let r = rows[i]
+        assert r == start + i && t.fixed(r, 32 + i) == 1
+        for j in 0..8u64 {
+            assert t.fixed(r, j) == t.chi_port(start, 8 * i + j) && t.fixed(r, 16 + j) == 1
+            assert t.value(r, j) == t.e.pvh[8 * i + j].to_u64()
+        }
+    }
+    rows[3] + 1
+}
+
+/// The packed rows of every block that the transcript absorbed without a source, after row `after`.
+fn Wired.literals(t: Wired, after: u64) -> Vec<u64> needs { std.test.Asserts } fails { rvm.RvmError } {
+    let (permutations, public, out): (Steps, Steps, Vec<u64>) = (t.rows(rvm.leanvm.P2), t.sources(.Public), [])
+    while permutations.at < permutations.all.len() && permutations.all[permutations.at] < after { permutations.at += 1 }
+    for message in t.e.w.messages {
+        // A duplex without inputs draws more lanes. A nonce has its own permutation.
+        let perm = permutations.next()?
+        let .Duplex(block) = message else { continue }
+        for i in 0..block.len() {
+            let r = perm - 2 * (block.len() - i)
+            assert t.fixed(r, rvm.leanvm.PACK) == 1 && t.fixed(r + 1, rvm.leanvm.PACK) == 1
+            if block[i] is .Some(id) {
+                if t.e.w.cells[id].input == .Some(.Public) { assert out.len() == 6 && public.next()? == t.starts[id] }
+                for j in 0..8 * t.e.w.cells[id].width { t.check_pack(r, j, port_at(t.starts[id] + j / 8, j % 8)) }
+            } else {
+                out.push(r)
+            }
+            for k in 0..4u64 { assert t.fixed(perm, 5 * i + k) == port_at(r + k / 2, 6 + 7 * (k % 2)) }
+        }
+    }
+    assert public.is_done()
+    out
+}
+
+/// A commitment and the first of the four rows that decompose it.
+@derive(Copy)
+struct Placed { row: u64, root: transcript.poseidon2.Digest }
+
+/// The key, the header and every commitment in the transcript. Gives the first row of the fixed words.
+fn Wired.check_commitments(
+    t: Wired, vk: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>, start: u64,
+) -> u64 needs { std.test.Asserts } fails { rvm.RvmError } {
+    let index = start + 4 * t.e.w.digests.len()
+    let (fixed, literal) = (index + 6, t.literals(index + 6)?)
+    for i in 0..4u64 {
+        assert t.fixed(index + 4, 32 + i) == vk.index_root().lanes[i].to_u64()
+        assert t.fixed(index + 5, i) == port_at(index + i, 8) && t.fixed(index + 5, 8 + i) == port_at(index + 4, i)
+    }
+    let words: Vec<leanvm_verifier.E> = []
+    for i in 0..5u64 { words.push(leanvm_verifier.E.new(std.bytes.load_u64_le(vk.commitment(), 8 * i), 0, 0)) }
+    words.push(vk.header())
+    for i in 0..6u64 {
+        let bytes = words[i].to_bytes()
+        for j in 0..24u64 {
+            let r = fixed + 3 * i + j / 8
+            assert t.fixed(r, rvm.leanvm.FIXED) == 1 && t.fixed(r, 32 + j % 8) == bytes[j].to_u64()
+            t.check_pack(literal[i], j, port_at(r, j % 8))
+        }
+    }
+    // The commitment of the witness in the reduction and again in the paired opening, then the fixed root of the index and
+    // the folded commitments.
+    let witness = Placed { row: start, root: t.e.w.digests[0] }
+    let roots: Vec<Placed> = [witness, witness, Placed { row: index, root: vk.index_root() }]
+    for i in 1..t.e.w.digests.len() { roots.push(Placed { row: start + 4 * i, root: t.e.w.digests[i] }) }
+    assert literal.len() == 6 + 2 * roots.len()
+    for k in 0..roots.len() {
+        for i in 0..4u64 {
+            let r = roots[k].row + i
+            assert t.fixed(r, rvm.leanvm.CANON) == 1 && t.word(r) == roots[k].root.lanes[i].to_u64()
+            for j in 0..8u64 { t.check_pack(literal[6 + 2 * k + i / 2], 8 * (i % 2) + j, port_at(r, 7 - j)) }
+        }
+    }
+    fixed
+}
+
+/// The bits of a query and the word that they give.
+fn Wired.check_query(
+    t: Wired, mut rotations: Steps, query: u64, sample: u64, offset: u64, depth: u64,
+) needs { std.test.Asserts } fails { rvm.RvmError } {
+    let (end, j) = (0u64, 0u64)
+    while j < depth {
+        let (r, at) = (rotations.next()?, offset + j)
+        end = r + 1
+        let col = if at % 8 == 0 { 0u64 } else { 1 }
+        assert t.fixed(r, col) == port_at(sample + at / 64, at % 64 / 8)
+        if col == 1 && at / 8 + 1 < 24 { assert t.fixed(r, 0) == port_at(sample + (at / 8 + 1) / 8, (at / 8 + 1) % 8) }
+        assert t.fixed(r, 32 + (8 - at % 8) % 8) == 1
+        j += 8
+    }
+    for j in 0..8u64 {
+        let r = end + j / 4
+        assert t.fixed(r, rvm.leanvm.ADD) == 1 && t.fixed(r, 8 + j % 4) == port_at(query, j)
+        if j * 8 < depth { assert t.fixed(r, j % 4) == port_at(end - (depth + 7) / 8 + j, 2) }
+    }
+}
+
+/// Every query, leaf and path, in order and each once.
+fn Wired.check_openings<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    t: Wired, vk: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>, start: u64,
+) needs { std.test.Asserts, leanvm_verifier.Trace } fails { rvm.RvmError, leanvm_verifier.VerifierError } {
+    let config = leanpcs.schedule<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(vk.committed_n())?
+    let (count, indices): (u64, Vec<u64>) = (0, t.sources(.Query).all)
+    for n in config.queries { count += n }
+    assert indices.len() == count && t.e.w.queries.len() == count && t.e.w.paths.len() == count + config.queries[0]
+    assert t.e.w.digests.len() == config.queries.len()
+    let (leaves, routes, rotations) = (t.sources(.Leaf), t.rows(rvm.leanvm.ROUTE), t.rows(rvm.leanvm.ROTATE))
+    // Checks of work can rotate before the last draw.
+    let canonical = t.rows(rvm.leanvm.CANON).all
+    while rotations.all[rotations.at] <= canonical[canonical.len() - 1] { rotations.at += 1 }
+    let (remaining, cursor, next) = (vk.committed_n(), 0u64, 0u64)
+    for level in 0..config.queries.len() {
+        remaining -= config.folds[level]
+        let depth = remaining + config.log_inv_rates[level]
+        let roots: Vec<Placed> = [Placed { row: start + 4 * level, root: t.e.w.digests[level] }]
+        if level == 0 { roots.push(Placed { row: start + 4 * t.e.w.digests.len(), root: vk.index_root() }) }
+        for paired in 0..roots.len() {
+            for i in 0..config.queries[level] {
+                let (query, q, path) = (indices[cursor + i], t.e.w.queries[cursor + i], next)
+                next += 1
+                assert q.bits == depth && q.offset == (i % (192 / depth)) * depth
+                assert t.e.w.cells[q.sample].input == .Some(.Challenge)
+                if paired == 0 { t.check_query(mut rotations, query, t.starts[q.sample], q.offset, depth)? }
+                t.check_path(mut leaves, mut routes, path, query, depth, roots[paired])?
+            }
+        }
+        cursor += config.queries[level]
+    }
+    assert next == t.e.w.paths.len() && routes.is_done() && rotations.is_done() && leaves.is_done()
+}
+
+/// Path `id` from its leaf to the commitment.
+fn Wired.check_path(
+    t: Wired, mut leaves: Steps, mut routes: Steps, id: u64, query: u64, depth: u64, to: Placed,
+) needs { std.test.Asserts } fails { rvm.RvmError } {
+    let (path, sources): (view leanvm_verifier.Path, Vec<u64>) = (t.e.w.paths[id], [])
+    assert t.word(query) == path.position && path.siblings.len() == depth && path.zeros == 0
+    for word in path.words {
+        let r = leaves.next()?
+        assert t.word(r) == word
+        sources.push(r)
+    }
+    let (first, size) = (routes.next()?, path.words.len())
+    let pack = first - 2 - 3 * ((size + 8) / 9) - (8 * size + 11) / 12
+    assert t.check_leaf(pack, sources) == first - 2
+    let child = leanvm_verifier.hash_leaf(path.words)
+    for j in 0..depth {
+        let (r, sibling) = (first + 5 * j, path.siblings[j])
+        if j > 0 { assert routes.next()? == r }
+        assert t.fixed(r, 12) == port_at(query, j / 8) && t.fixed(r, 32 + j % 8) == 1
+        let (left, right) = if (path.position >> j) & 1 == 0 { (child, sibling) } else { (sibling, child) }
+        for k in 0..8u64 {
+            assert t.value(r, k) == (if k < 4 { left.lanes[k] } else { right.lanes[k - 4] }).to_u64()
+            assert t.fixed(r + 1, k) == port_at(r, k)
+        }
+        for k in 0..4u64 { assert t.fixed(r, 8 + k) == port_at(if j == 0 { r - 2 } else { r - 1 }, 8 + k) }
+        child = leanvm_verifier.hash_pair(left, right)
+    }
+    assert child == to.root
+    let check = first + 5 * depth
+    assert t.fixed(check, rvm.leanvm.ADD) == 1
+    for k in 0..4u64 { assert t.fixed(check, k) == port_at(check - 1, 8 + k) && t.fixed(check, 8 + k) == port_at(to.row + k, 8) }
+}
+
+/// Another word of the key or another public hash breaks the rows that hold them.
+fn check_pins(mut t: rvm.leanvm.Tables, fixed: u64, other: [u8; 32]) needs { std.test.Asserts } {
+    // The fifth word is not part of the IV.
+    for i in 0..5u64 {
+        let open = t.open(fixed + 3 * i)
+        assert t.holds(open)
+        for j in 32..40u64 {
+            open[j] = open[j].add(field.Ef.ONE)
+            assert !t.holds(open)
+            open[j] = open[j].sub(field.Ef.ONE)
+        }
+    }
+    let first = t.row_of(rvm.leanvm.PUBLIC)
+    let own = t.relation.public
+    let (height, seen) = (t.base.fixed.len() / rvm.COLS, 0u64)
+    for r in first..t.base.rows {
+        if t.base.fixed[rvm.leanvm.PUBLIC * height + r] != field.Fp.ONE { continue }
+        let open = t.open(r)
+        assert t.holds(open)
+        for i in 0..4u64 { t.relation.public[5 + i] = field.Ef.from_u64(std.bytes.load_u64_be(other, 8 * i)) }
+        assert !t.holds(open)
+        t.relation.public = own
+        seen += 1
+    }
+    assert seen == 4
+}
+
+/// The program of a circuit that hashes ten public words, under this public hash.
+fn check_binding<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(hash: PublicHash) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Random, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let (c, words, public, bytes): (gkr_keccak.CircuitBuilder, Vec<gkr_keccak.Word64>, Vec<u64>, Vec<u8>) =
+        (gkr_keccak.CircuitBuilder.new(), [], [], [])
+    for i in 1..11u64 {
+        words.push(c.public_word64())
+        public.push(i)
+        bytes.push_u64_le(i)
+    }
+    let digest = c.keccak256(words)
+    let expected = c.public_digest()
+    c.assert_eq_digest(digest, expected)
+    public.append_copy(digest_words(bytes))
+    let circuit = c.compile()?
+    let (program, batch, size): ([u8; 40], u64, Option<BlueprintSchedule>) = (circuit.verifying_key(), circuit.batch_size(), .Some(.N25))
+    let key = blueprint_key<H>(move circuit)?
+    let (vk, inputs) = (key.vk(), gkr_keccak.Inputs { words: [], bits: [] })
+    let proof = prove_blueprint<H>(key, inputs, public)?
+    let made = record_blueprint<H>(vk, public, proof, hash, size)?
+    assert made.execution.pvh == hash.digest(public) && made.execution.w.digests[0] == proof.proof.root
+    for i in 0..public.len() {
+        let changed = public.clone()
+        changed[i] ^= 1
+        assert hash.digest(changed) != made.execution.pvh
+        assert (try record_blueprint<H>(vk, changed, proof, hash, size)) is .Err(_)
+    }
+    for i in 0..4u64 {
+        let own = proof.proof.root.lanes[i]
+        proof.proof.root.lanes[i] = own.add(field.Fp.ONE)
+        assert (try record_blueprint<H>(vk, public, proof, hash, size)) is .Err(_)
+        proof.proof.root.lanes[i] = own
+        let index = vk.index_root()
+        index.lanes[i] = index.lanes[i].add(field.Fp.ONE)
+        let other = rebuilt<H>(vk, batch, program, index, public.len())?
+        assert (try record_blueprint<H>(other, public, proof, hash, size)) is .Err(_)
+    }
+    let tables = rvm.leanvm.tables_of(made.execution)?
+    let rvm.leanvm.Recorded { execution, .. } = move made
+    let t = Wired.of(move execution)?
+    let start = t.check_statement(public, hash)?
+    let fixed = t.check_commitments(vk, start)?
+    t.check_openings<H>(vk, start)?
+    // The digest of the other mode must fail.
+    let other: PublicHash = if hash == .Poseidon2 { .Keccak256 } else { .Poseidon2 }
+    check_pins(mut tables, fixed, other.digest(public))
+}
+
+@timeout(ms: 120_000)
+test "every input of an indexed program is wired once" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        check_binding<leanpcs.Poseidon2Goldilocks>(.Poseidon2)?
+        check_binding<leanpcs.Poseidon2Rate4>(.Poseidon2)?
+    }
+}
+
+@timeout(ms: 120_000)
+test "every input of an indexed program is wired once under the Keccak public hash" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        check_binding<leanpcs.Poseidon2Goldilocks>(.Keccak256)?
+        check_binding<leanpcs.Poseidon2Rate4>(.Keccak256)?
+    }
+}

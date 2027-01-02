@@ -1,0 +1,301 @@
+namespace rvm.leanvm
+
+/// The registration of a golden first proof, from `core/l1-verifier/fixtures`.
+struct Golden { key: rvm.late.Key, public: statement.PublicInputs }
+
+fn golden_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("../core/l1-verifier/fixtures/$name")?
+}
+
+fn bytes32(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = b[i] }
+    out
+}
+
+fn digest_of(b: [u8]) -> transcript.poseidon2.Digest fails { rvm.RvmError } {
+    let .Some(d) = transcript.poseidon2.Digest.decode(bytes32(b)) else { fail .Encoding }
+    d
+}
+
+/// The fields of a `.key` file around a relation's own root and IV: root, first coefficient, key and public digest.
+fn golden_key(
+    bytes: [u8], zkvm_id: statement.ZkVmId, bytecode: transcript.poseidon2.Digest, iv: [u8; 32],
+) -> Golden fails { rvm.RvmError } {
+    let word: [u8; 8] = [0; 8]
+    for i in 0..8u64 { word[i] = bytes[32 + i] }
+    let .Some(first) = field.Fp.from_be_bytes(word) else { fail .Encoding }
+    Golden {
+        key: rvm.late.Key { bytecode, iv, fixed: rvm.late.Commitment { root: digest_of(bytes)?, first } },
+        public: statement.PublicInputs { zkvm_id, program_vkey: bytes32(bytes[40..]), public_values_hash: bytes32(bytes[72..]) },
+    }
+}
+
+fn golden() -> Golden needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    let root = digest_of(leanvm_verifier.fixture("leanvm.opening")?)?
+    golden_key(golden_file("leanvm.key")?, .LeanVm, root, leanvm_verifier.guest_iv()?)?
+}
+
+/// The bridge of a first proof, its size, and the golden proof of that machine.
+fn check_bridge<A: rvm.late.Air + std.Copy>(
+    air: A, g: Golden, name: str, rows: u64, cells: u64,
+) needs { std.test.Asserts, std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    let policy = rvm.Policy.BRIDGE_N22
+    assert g.key.vk(air)? == g.public.program_vkey
+    let (_, blank) = rvm.recursion.late.bridge(air, g.key, g.public, .None)?
+    let layout = blank.required_layout(policy.row_log())
+    assert (layout.used_rows(), layout.memory * rvm.PORTS) == (rows, cells)
+    let (outer, circuit) = rvm.recursion.late.bridge(air, g.key, g.public, .Some(golden_file("$name.n25")?))?
+    let done = rvm.recursion.complete(policy, circuit)?
+    assert done.layout == layout
+    let program = done.program_digest()
+    assert rvm.recursion.complete(policy, blank)?.program_digest() == program
+    // Rust proved the same machine, so the program is the same one.
+    rvm.verify(rvm.Key { policy, layout, program }, outer, golden_file("$name.n22")?)?
+}
+
+@timeout(ms: 120_000)
+test "the leanVM bridge keeps its size and accepts the golden proof" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { check_bridge(LeanVm {}, golden()?, "leanvm", 36132, 21584)? }
+}
+
+/// The execution behind the golden proof, from the aggregate and the opening `name`.
+fn execution_of(name: str) -> Execution needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError, leanvm_verifier.VerifierError } {
+    let opening = leanvm_verifier.fixture("$name.opening")?
+    let (proof, claims) = (leanvm_verifier.fixture("$name.proof")?, leanvm_verifier.claims_of("$name.claims")?)
+    Execution.new(proof, claims, leanvm_verifier.guest_iv()?, digest_of(opening)?, opening[32..])?
+}
+
+fn columns_of(base: rvm.late.BaseTables) -> rvm.late.Columns from { base } {
+    rvm.late.Columns { fixed: base.fixed, main: base.main, rows: base.rows }
+}
+
+/// Rows with this selector.
+fn count_of(base: rvm.late.BaseTables, op: u64) -> u64 {
+    let (height, n) = (base.fixed.len() / rvm.COLS, 0u64)
+    for x in base.fixed[op * height..op * height + base.rows] { if x == field.Fp.ONE { n += 1 } }
+    n
+}
+
+@timeout(ms: 120_000)
+test "synthetic inputs do not change the wiring of leanVM" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let exec = execution_of("leanvm")?
+        let base = exec.compile(false)?
+        let (edges, nodes) = (count_of(base, WIRE), count_of(base, NODE))
+        assert (base.rows, edges) == (432_978, 19_024)
+        let (wide, narrow) = (0u64, 0u64)
+        for c in exec.w.cells { if c.carries.is_some() { if c.width == 3 { wide += 1 } else { narrow += 1 } } }
+        assert nodes == 8 * wide + 3 * narrow
+        assert count_of(base, RANGE) == leanvm_verifier.RANGE
+        // Main alone has the same fingerprint and no fixed table.
+        let main = exec.compile(true)?
+        assert main.fixed.len() == 0 && main.main == base.main && main.wiring == base.wiring && main.rows == base.rows
+        drop_tables(move main)
+        let opening = leanvm_verifier.fixture("leanvm.opening")?
+        let (proof, claims) = (leanvm_verifier.fixture("leanvm.proof")?, leanvm_verifier.claims_of("leanvm.claims")?)
+        exec.w = leanvm_verifier.generate(proof, claims, exec.iv, exec.bytecode, opening[32..], true)?
+        let synthetic = exec.compile(false)?
+        assert synthetic.fixed == base.fixed && synthetic.wiring == base.wiring && synthetic.main != base.main
+    }
+}
+
+fn drop_tables(move base: rvm.late.BaseTables) {}
+
+/// Coins that need no transcript.
+fn coins_of(i: u64) -> field.Ef { field.Ef.new(field.Fp.from_u64(i), field.Fp.from_u64(5 * i + 2), field.Fp.from_u64(17 * i + 1)) }
+
+/// Fixed challenges around the quotient of this execution.
+fn relation_of(exec: Execution) -> rvm.late.Relation<field.Ef> needs { std.tasks.Tasks } {
+    let a = rvm.Native {}
+    let early = rvm.late.Early { bus: rvm.late.Lookup.new(mut a, coins_of(1), coins_of(2)), rho: coins_of(3) }
+    let point = rvm.late.Point.new(mut a, early, coins_of(4), coins_of(5), exec.quotients(early.rho))
+    let public: [field.Ef; 9] = [field.Ef.ZERO; 9]
+    for i in 0..4u64 { public[5 + i] = field.Ef.from_u64(std.bytes.load_u64_be(exec.pvh, 8 * i)) }
+    rvm.late.Relation { point, bus: rvm.late.Lookup.new(mut a, coins_of(6), coins_of(7)), alpha: coins_of(8), public }
+}
+
+/// The four tables of an execution under [[relation_of]].
+struct Tables { base: rvm.late.BaseTables, first: Vec<field.Fp>, second: Vec<field.Fp>, relation: rvm.late.Relation<field.Ef> }
+
+fn tables_of(exec: Execution) -> Tables needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (relation, base) = (relation_of(exec), exec.compile(false)?)
+    let FirstTable { table, .. } = exec.first_trace(columns_of(base), relation.point)?
+    let second = second_trace(columns_of(base), relation.point, table, relation.bus)?
+    Tables { base: move base, first: move table, second: move second, relation }
+}
+
+fn Tables.views(t: Tables) -> [[field.Fp]; 4] from { t } { [t.base.fixed[..], t.base.main[..], t.first[..], t.second[..]] }
+
+/// Row `r` of the four tables.
+fn Tables.open(t: Tables, r: u64) -> [field.Ef; 336] {
+    let open: [field.Ef; 336] = [field.Ef.ZERO; 336]
+    read_open(mut open[..84], t.base.fixed, r)
+    read_open(mut open[84..168], t.base.main, r)
+    read_open(mut open[168..252], t.first, r)
+    read_open(mut open[252..], t.second, r)
+    open
+}
+
+fn Tables.holds(t: Tables, open: [field.Ef; 336]) -> bool { evaluate_row(open, t.relation) == field.Ef.ZERO }
+
+/// The first row with this selector.
+fn Tables.row_of(t: Tables, op: u64) -> u64 {
+    let height = t.base.fixed.len() / rvm.COLS
+    std.slice.find_index(t.base.fixed[op * height..(op + 1) * height], { x => x == field.Fp.ONE }) ?? height
+}
+
+/// Each listed change `(selector, table, column)` breaks the first row with that selector.
+fn Tables.check_changes(t: Tables, changes: [(u64, u64, u64)]) needs { std.test.Asserts } {
+    for (op, table, col) in changes {
+        let open = t.open(t.row_of(op))
+        assert t.holds(open)
+        open[84 * table + col] = open[84 * table + col].add(field.Ef.ONE)
+        assert !t.holds(open)
+    }
+}
+
+/// Another value of a committed bit breaks row `r`.
+fn Tables.check_bit(t: Tables, r: u64, col: u64) needs { std.test.Asserts } {
+    let open = t.open(r)
+    assert t.holds(open)
+    open[84 + col] = field.Ef.ONE.sub(open[84 + col])
+    assert !t.holds(open)
+}
+
+fn flipped(bytes: [u8], at: u64, bit: u64) -> Vec<u8> {
+    let out = bytes.to_vec()
+    out[at] ^= (1u64 << bit).to_u8()
+    out
+}
+
+// Hash, range, both buses, arithmetic and public bindings are changed at their own rows, without another witness.
+@timeout(ms: 120_000)
+test "the leanVM relation holds at every row and agrees with the verifier on changed inputs" {
+    provide { std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off } {
+        let exec = execution_of("leanvm")?
+        let t = tables_of(exec)?
+        assert first_failure(t.views(), t.relation).is_none()
+        assert exec.check(t.relation)?.is_none()
+        t.check_changes([
+            (P2, 1, 30), (P2 + 1, 1, 25), (P2 + 2, 1, 22), (CHI, 1, 24), (ROUTE, 1, 8), (PUBLIC, 1, 2), (RANGE, 1, 0), (NODE, 1, 24),
+            (WIRE, 2, 15), (WIRE, 3, 3), (CANON, 1, 0), (WORK, 1, 2), (SUB, 1, 24),
+        ])
+        // Match offsets in the proof to the source slots, over all deferred scalars, the eight words of the shape and the
+        // messages after them. Change the committed row directly, past the checks of the host.
+        let (guest, claims, proof) = (leanvm_verifier.guest()?, leanvm_verifier.claims_of("leanvm.claims")?, leanvm_verifier.fixture("leanvm.proof")?)
+        leanvm_verifier.verify_aggregate(guest, claims, proof)?
+        let (start, ordinal) = (0u64, 0u64)
+        for cell in exec.w.cells {
+            if ordinal < 64 && (cell.input == .Some(.Deferred) || cell.input == .Some(.Scalar)) {
+                let (byte, bit) = ((ordinal * 13 + 7) % 24, ordinal % 8)
+                let offset = 24 * ordinal + byte + if ordinal >= 32 { 32 } else { 0 }
+                assert proof[offset].to_u64() == cell.word[byte / 8] >> (8 * (byte % 8)) & 0xff
+                assert (try leanvm_verifier.verify_aggregate(guest, claims, flipped(proof, offset, bit))) is .Err(_)
+                t.check_bit(start + byte / 8, byte % 8 * 8 + bit)
+                ordinal += 1
+            }
+            start += cell.width
+        }
+        assert ordinal == 64
+    }
+}
+
+/// Registers the wiring of `exec`, proves it with that registration, and compares with the golden key and proof.
+fn check_golden<A: rvm.late.Air + std.Copy + std.Shareable>(
+    air: A, exec: Execution, g: Golden, proof: [u8],
+) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError } {
+    assert exec.pvh == g.public.public_values_hash
+    let base = exec.compile(false)?
+    let rvm.late.BaseTables { fixed, wiring, .. } = move base
+    let handle = rvm.late.FixedCommitment.new(air, move fixed, wiring)?
+    defer handle.release()
+    assert exec.key(handle.commitment()) == g.key
+    let made = provide { Prover(exec) } { rvm.late.prove_with_fixed(air, g.key, g.public, handle)? }
+    assert made == proof.to_vec()
+}
+
+@timeout(ms: 1_800_000)
+@tag("slow")
+test "the golden leanVM proof is reproduced" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } { check_golden(LeanVm {}, execution_of("leanvm")?, golden()?, golden_file("leanvm.n25")?)? }
+}
+
+// Execution.new records a fresh graph from this proof and its own opening, without the golden proof.
+@timeout(ms: 120_000)
+test "a second aggregate has the registered wiring" {
+    provide { std.tasks.PoolTasks, std.sys.Host, whir.Accelerator.Cpu } {
+        assert leanvm_verifier.fixture("leanvm_second.proof")? != leanvm_verifier.fixture("leanvm.proof")?
+        let (exec, g) = (execution_of("leanvm_second")?, golden()?)
+        assert exec.bytecode == g.key.bytecode && exec.pvh != g.public.public_values_hash
+        let base = exec.compile(false)?
+        assert base.rows == 432_978
+        assert rvm.late.fixed_commitment(LeanVm {}, base.fixed)? == g.key.fixed
+    }
+}
+
+/// Whether the program refuses the recording after a change.
+fn is_refused(e: Execution, change: (mut leanvm_verifier.Witness) -> ()) -> bool needs { std.tasks.Tasks } {
+    let other = e.clone()
+    change(mut other.w)
+    (try other.compile(false)) is .Err(.Statement)
+}
+
+fn first_of(w: leanvm_verifier.Witness, kind: leanvm_verifier.Input) -> u64 {
+    std.slice.find_index(w.cells, { c => c.input == .Some(kind) }) ?? w.cells.len()
+}
+
+fn extra_cell(mut w: leanvm_verifier.Witness, kind: leanvm_verifier.Input) {
+    w.cells.push(leanvm_verifier.Cell { word: [0, 0, 0], width: 1, input: .Some(kind), carries: .None, uses: 0 })
+}
+
+/// Turn the first literal of the transcript into a source, or the first source into a literal.
+fn swap_slot(mut w: leanvm_verifier.Witness, literal: bool) {
+    let id = first_of(w, .Challenge)
+    for round in 0..w.messages.len() {
+        let slots = match w.messages[round] { .Duplex(slots) => slots.clone(), _ => [] }
+        let .Some(i) = std.slice.find_index(slots, { x => x.is_none() == literal }) else { continue }
+        slots[i] = if literal { .Some(id) } else { .None }
+        w.messages[round] = .Duplex(move slots)
+        return
+    }
+}
+
+/// Parts of a recording that are missing or left over, which every program refuses.
+fn check_shapes(e: Execution) needs { std.test.Asserts, std.tasks.Tasks } {
+    assert !is_refused(e, { mut w => w.cells[0].uses += 0 })
+    assert is_refused(e, { mut w => extra_cell(mut w, .Leaf) })
+    assert is_refused(e, { mut w => extra_cell(mut w, .Query) })
+    assert is_refused(e, { mut w => { let _ = w.paths.try_pop() } })
+    assert is_refused(e, { mut w =>
+        let path = w.paths[0].clone()
+        w.paths.push(move path)
+    })
+    assert is_refused(e, { mut w => { let _ = w.queries.try_pop() } })
+    assert is_refused(e, { mut w =>
+        let query = w.queries[0]
+        w.queries.push(query)
+    })
+    assert is_refused(e, { mut w => { let _ = w.draws.try_pop() } })
+    assert is_refused(e, { mut w =>
+        let draw = w.draws[0]
+        w.draws.push(draw)
+    })
+    assert is_refused(e, { mut w => { let _ = w.digests.try_pop() } })
+    assert is_refused(e, { mut w =>
+        let root = w.digests[0]
+        w.digests.push(root)
+    })
+    assert is_refused(e, { mut w => w.messages.push(.Start) })
+    assert is_refused(e, { mut w => swap_slot(mut w, true) })
+    assert is_refused(e, { mut w => swap_slot(mut w, false) })
+}
+
+@timeout(ms: 120_000)
+test "recordings of another shape than that of leanVM are refused" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { check_shapes(execution_of("leanvm")?) }
+}

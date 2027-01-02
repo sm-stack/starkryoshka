@@ -1,0 +1,315 @@
+/// Build both late tables from one compilation of the base columns.
+namespace rvm.leanvm
+
+/// Rows that are computed in parallel before their running sums are taken in order.
+const BATCH: u64 = 8192
+/// Rows whose denominators are inverted together.
+const SHARED: u64 = 32
+
+fn store(mut table: [field.Fp], r: u64, col: u64, v: field.Ef) {
+    let height = table.len() / rvm.COLS
+    for i in 0..3u64 { table[(col + i) * height + r] = v.c[i] }
+}
+
+fn load(table: [field.Fp], r: u64, col: u64) -> field.Ef {
+    let height = table.len() / rvm.COLS
+    field.Ef.new(table[col * height + r], table[(col + 1) * height + r], table[(col + 2) * height + r])
+}
+
+/// The columns of a row and the leading ones of the next row, with zero past the last.
+fn read_open(mut out: [field.Ef], table: [field.Fp], r: u64) requires out.len() == 84 {
+    let height = table.len() / rvm.COLS
+    for c in 0..rvm.COLS { out[c] = field.Ef.from_base(table[c * height + r]) }
+    for c in 0..rvm.NEXT_COLS {
+        out[rvm.COLS + c] = if r + 1 < height { field.Ef.from_base(table[c * height + r + 1]) } else { field.Ef.ZERO }
+    }
+}
+
+/// Values of a row of the first late table: the sums of [[bus]], their total, both values of [[parts]] and a status.
+const FIRST_ROW: u64 = 16
+/// Values of a row of the second one: the sums of [[bus]], their total and a status.
+const SECOND_ROW: u64 = 9
+
+/// The row has an evaluation.
+const EVALUATES: field.Ef = field.Ef.ONE
+/// A denominator is zero.
+const POLE: field.Ef = field.Ef.from_u64(2)
+
+/// Fractions of several rows over one inversion. A term with a zero count has no denominator.
+struct Fractions { num: [field.Ef; 768], den: [field.Ef; 768] }
+
+fn Fractions.new() -> Fractions { Fractions { num: [field.Ef.ZERO; 768], den: [field.Ef.ONE; 768] } }
+
+@inline
+fn Fractions.set(mut f: Fractions, at: u64, term: (field.Ef, field.Ef)) {
+    f.num[at] = term.0
+    f.den[at] = if term.0 == field.Ef.ZERO { field.Ef.ONE } else { term.1 }
+}
+
+/// Write the sums of pairs and their total for each row of `terms` fractions. Gives false at a pole.
+fn Fractions.write(mut f: Fractions, mut out: [field.Ef], width: u64, terms: u64) -> bool {
+    let (count, scratch) = (out.len() / width * terms, [field.Ef.ZERO; 768])
+    if (try field.batch_inv_in_place(mut f.den[..count], mut scratch[..count])) is .Err(_) { return false }
+    for i in 0..out.len() / width {
+        let total = field.Ef.ZERO
+        for j in 0..terms / 2 {
+            let at = terms * i + 2 * j
+            let v = rvm.product(f.num[at], f.den[at]).add(rvm.product(f.num[at + 1], f.den[at + 1]))
+            out[width * i + j] = v
+            total = total.add(v)
+        }
+        out[width * i + terms / 2] = total
+    }
+    true
+}
+
+/// The independent part of up to [[SHARED]] rows of the first late table. It only reads the base tables.
+fn first_rows(mut out: [field.Ef], base: rvm.late.Columns, start: u64, point: rvm.late.Point<field.Ef>) {
+    let (a, terms, f, m) = (rvm.Native {}, Fractions.new(), [field.Ef.ZERO; 84], [field.Ef.ZERO; 84])
+    for i in 0..out.len() / FIRST_ROW {
+        let at = FIRST_ROW * i
+        read_open(mut f, base.fixed, start + i)
+        for j in 12..FIRST_ROW { out[at + j] = field.Ef.ZERO }
+        if f[WIRE] == field.Ef.ONE { continue }
+        read_open(mut m, base.main, start + i)
+        let row = main_terms(mut a, f, m, point.early.bus.powers[1], point.early.bus.powers[192], point.early.bus.gamma)
+        for j in 0..24u64 { terms.set(24 * i + j, row[j]) }
+        if f[SOURCE] == field.Ef.ONE || f[NODE] == field.Ef.ONE {
+            let (value, carry) = parts(mut a, f, m, point.z, point.w)
+            out[at + 13] = value
+            out[at + 14] = carry
+            out[at + 15] = EVALUATES
+        }
+    }
+    if !terms.write(mut out, FIRST_ROW, 24) { for i in 0..out.len() / FIRST_ROW { out[FIRST_ROW * i + 15] = POLE } }
+}
+
+/// The running state of the arithmetic relation, in the order of the instructions.
+struct Arithmetic {
+    /// Weight and value of every finished cell.
+    powers: Vec<field.Ef>
+    values: Vec<field.Ef>
+    sum: field.Ef
+    rho: field.Ef
+    value: field.Ef
+    carry: field.Ef
+}
+
+fn Arithmetic.new(point: rvm.late.Point<field.Ef>) -> Arithmetic {
+    Arithmetic {
+        powers: [], values: [], sum: field.Ef.ZERO.sub(point.quotient), rho: field.Ef.ONE, value: field.Ef.ZERO, carry: field.Ef.ZERO,
+    }
+}
+
+/// Columns 6 to 15 and 60 of row `r`, and the operands of a wire. `row` is the row's result of [[first_rows]].
+fn Arithmetic.row(
+    mut s: Arithmetic, mut table: [field.Fp], r: u64, base: rvm.late.Columns, row: [field.Ef], rho: field.Ef,
+) {
+    let height = table.len() / rvm.COLS
+    let fixed = base.fixed
+    if fixed[WIRE * height + r] == field.Fp.ONE {
+        s.wires(mut table, r, fixed)
+        return
+    }
+    if row[15] == EVALUATES {
+        store(mut table, r, 6, s.rho)
+        store(mut table, r, 9, s.value)
+        store(mut table, r, 12, s.carry)
+        s.value = s.value.add(row[13])
+        s.carry = s.carry.add(row[14])
+        if fixed[END * height + r] == field.Fp.ONE {
+            s.values.push(s.value)
+            s.powers.push(s.rho)
+            if fixed[NODE * height + r] == field.Fp.ONE {
+                s.sum = s.sum.sub(s.rho.mul(s.value.add(s.carry).add(s.carry)))
+                s.rho = s.rho.mul(rho)
+            }
+            s.value = field.Ef.ZERO
+            s.carry = field.Ef.ZERO
+        }
+    }
+    if fixed[CANON * height + r] == field.Fp.ONE {
+        let high = 0u64
+        for i in 32..64u64 { high |= base.main[i * height + r].to_u64() << (i - 32) }
+        table[60 * height + r] = field.Fp.from_u64(0xffff_ffff - high).inv() ?? field.Fp.ZERO
+    }
+}
+
+/// The values on the four wires of a row.
+fn Arithmetic.wires(mut s: Arithmetic, mut table: [field.Fp], r: u64, fixed: [field.Fp]) {
+    let height = table.len() / rvm.COLS
+    for j in 0..4u64 {
+        let v = [field.Ef.ONE; 3]
+        for i in 0..3u64 {
+            let port = 3 * j + i
+            if fixed[(16 + port) * height + r] != field.Fp.ZERO {
+                let address = fixed[port * height + r].to_u64() - 1
+                v[i] = if i == 2 { s.powers[address - WEIGHT] } else { s.values[address] }
+            }
+            store(mut table, r, 15 + 3 * port, v[i])
+        }
+        if fixed[(32 + j) * height + r] == field.Fp.ONE { s.sum = s.sum.add(v[0].mul(v[1]).mul(v[2])) }
+    }
+}
+
+/// The first late table and the state after its last row.
+struct FirstTable { table: Vec<field.Fp>, state: Arithmetic }
+
+/// Inversions and polynomial evaluations are independent. The dependencies, wire reads and the exclusive bus prefix keep
+/// their original order.
+fn Execution.first_trace(
+    e: Execution, base: rvm.late.Columns, point: rvm.late.Point<field.Ef>,
+) -> FirstTable needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let table = Vec.filled(base.fixed.len(), field.Fp.ZERO)
+    let (sum, state, height) = (field.Ef.ZERO, Arithmetic.new(point), base.fixed.len() / rvm.COLS)
+    let rows = Vec.filled(FIRST_ROW * std.num.min(BATCH, base.rows), field.Ef.ZERO)
+    let start = 0u64
+    while start < base.rows {
+        let count = std.num.min(BATCH, base.rows - start)
+        rows.truncate(FIRST_ROW * count)
+        std.tasks.par_for_chunks_mut(mut rows, FIRST_ROW * SHARED) { part, mut out => first_rows(mut out, base, start + SHARED * part, point) }
+        for i in 0..count {
+            let (r, at) = (start + i, FIRST_ROW * i)
+            if rows[at + 15] == POLE { fail .Relation }
+            if r > 0 { store(mut table, r, 3, state.sum) }
+            store(mut table, r, 0, sum)
+            sum = sum.add(rows[at + 12])
+            if base.fixed[WIRE * height + r] == field.Fp.ZERO { for j in 0..12u64 { store(mut table, r, 15 + 3 * j, rows[at + j]) } }
+            state.row(mut table, r, base, rows[at..at + FIRST_ROW], point.early.rho)
+        }
+        start += count
+    }
+    if sum != field.Ef.ZERO || state.sum != field.Ef.ZERO || state.values.len() != e.w.cells.len() { fail .Relation }
+    FirstTable { table: move table, state: move state }
+}
+
+/// Up to [[SHARED]] rows of the second late table.
+fn second_rows(
+    mut out: [field.Ef], base: rvm.late.Columns, start: u64, point: rvm.late.Point<field.Ef>, first: [field.Fp],
+    bus: rvm.late.Lookup<field.Ef>,
+) {
+    let (a, terms, height) = (rvm.Native {}, Fractions.new(), base.fixed.len() / rvm.COLS)
+    let (f, m, l) = ([field.Ef.ZERO; 84], [field.Ef.ZERO; 84], [field.Ef.ZERO; 84])
+    for i in 0..out.len() / SECOND_ROW {
+        let r = start + i
+        out[SECOND_ROW * i + 8] = field.Ef.ZERO
+        let wires = base.fixed[WIRE * height + r] != field.Fp.ZERO
+        if !wires && base.fixed[END * height + r] == field.Fp.ZERO { continue }
+        read_open(mut f, base.fixed, r)
+        let value = load(first, r, 9)
+        if wires {
+            read_open(mut l, first, r)
+        } else {
+            read_open(mut m, base.main, r)
+            let (word, _) = parts(mut a, f, m, point.z, point.w)
+            value = value.add(word)
+        }
+        let row = late_terms(mut a, f, l, Node { output: value, carry: field.Ef.ZERO, weight: load(first, r, 6) }, bus)
+        for j in 0..14u64 { terms.set(14 * i + j, row[j]) }
+    }
+    if !terms.write(mut out, SECOND_ROW, 14) { for i in 0..out.len() / SECOND_ROW { out[SECOND_ROW * i + 8] = POLE } }
+}
+
+fn second_trace(
+    base: rvm.late.Columns, point: rvm.late.Point<field.Ef>, first: [field.Fp], bus: rvm.late.Lookup<field.Ef>,
+) -> Vec<field.Fp> needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (table, sum) = (Vec.filled(base.fixed.len(), field.Fp.ZERO), field.Ef.ZERO)
+    let (rows, start) = (Vec.filled(SECOND_ROW * std.num.min(BATCH, base.rows), field.Ef.ZERO), 0u64)
+    while start < base.rows {
+        let count = std.num.min(BATCH, base.rows - start)
+        rows.truncate(SECOND_ROW * count)
+        std.tasks.par_for_chunks_mut(mut rows, SECOND_ROW * SHARED) { part, mut out =>
+            second_rows(mut out, base, start + SHARED * part, point, first, bus)
+        }
+        for i in 0..count {
+            let at = SECOND_ROW * i
+            if rows[at + 8] == POLE { fail .Relation }
+            store(mut table, start + i, 0, sum)
+            sum = sum.add(rows[at + 7])
+            for j in 0..7u64 { store(mut table, start + i, 3 + 3 * j, rows[at + j]) }
+        }
+        start += count
+    }
+    if sum != field.Ef.ZERO { fail .Relation }
+    table
+}
+
+/// The quotient of each node times its weight, over all nodes.
+fn Execution.quotients(e: Execution, rho: field.Ef) -> Vec<field.Ef> needs { std.tasks.Tasks } {
+    // The recorder appends exactly one quotient per output, in the order of the wire groups.
+    let groups = 0u64
+    for i in 0..e.w.wires.len() { if i == 0 || e.w.wires[i].output != e.w.wires[i - 1].output { groups += 1 } }
+    let (q, width, size) = (e.w.quotients[..], rvm.late.QUOTIENT, 256u64)
+    assert groups == q.len()
+    let partial = Vec.filled(width * ((q.len() + size - 1) / size), field.Ef.ZERO)
+    std.tasks.par_for_chunks_mut(mut partial, width) { part, mut out =>
+        let weight = rho.pow(size * part)
+        for i in size * part..std.num.min(size * (part + 1), q.len()) {
+            for j in 0..width { out[j] = out[j].add(weight.scale(signed(q[i][j]))) }
+            weight = weight.mul(rho)
+        }
+    }
+    let out = Vec.filled(width, field.Ef.ZERO)
+    for i in 0..partial.len() { out[i % width] = out[i % width].add(partial[i]) }
+    out
+}
+
+@inline(always)
+fn signed(x: i32) -> field.Fp { if x < 0 { field.Fp.from_u64((-x).to_u64()).neg() } else { field.Fp.from_u64(x.to_u64()) } }
+
+/// The tables of a recorded verification.
+pub layer Prover(e: view Execution): rvm.late.Prover needs { std.tasks.Tasks } {
+    fn cell_count() -> Option<u64> { .Some(e.w.cells.len()) }
+    fn base(registered: Option<rvm.late.Wiring>) -> rvm.late.BaseTables fails { rvm.RvmError } {
+        if registered is .Some(w) {
+            let made = e.compile(true)?
+            if made.wiring == .Some(w) { return made }
+        }
+        e.compile(false)?
+    }
+    fn prepare() -> rvm.late.Prepared fails { rvm.RvmError } { rvm.late.Prepared { base: e.compile(false)?, first: .None } }
+    fn quotient(early: rvm.late.Early<field.Ef>) -> Vec<field.Ef> fails { rvm.RvmError } { e.quotients(early.rho) }
+    fn first(base: rvm.late.Columns, point: rvm.late.Point<field.Ef>) -> Vec<field.Fp> fails { rvm.RvmError } {
+        let FirstTable { table, .. } = e.first_trace(base, point)?
+        table
+    }
+    fn second(
+        base: rvm.late.Columns, point: rvm.late.Point<field.Ef>, first: [field.Fp], bus: rvm.late.Lookup<field.Ef>,
+    ) -> Vec<field.Fp> fails { rvm.RvmError } { second_trace(base, point, first, bus)? }
+    fn release(move base: rvm.late.BaseTables) {}
+}
+
+/// Evaluate the actual AIR at every committed row, including both lookup endpoints, before spending time on polynomial
+/// commitments. Gives the first row that fails. Rejects an invalid witness or arithmetic lift.
+pub fn Execution.check(
+    e: Execution, relation: rvm.late.Relation<field.Ef>,
+) -> Option<u64> needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let base = e.compile(false)?
+    let columns = rvm.late.Columns { fixed: base.fixed, main: base.main, rows: base.rows }
+    let FirstTable { table, .. } = e.first_trace(columns, relation.point)?
+    let second = second_trace(columns, relation.point, table, relation.bus)?
+    first_failure([base.fixed[..], base.main[..], table[..], second[..]], relation)
+}
+
+/// Evaluate the relation at one row of the four tables.
+fn evaluate_at(tables: [[field.Fp]; 4], r: u64, relation: rvm.late.Relation<field.Ef>) -> field.Ef {
+    let open: [field.Ef; 336] = [field.Ef.ZERO; 336]
+    for t in 0..4u64 { read_open(mut open[84 * t..84 * (t + 1)], tables[t], r) }
+    evaluate_row(open, relation)
+}
+
+/// The first row at which the relation does not vanish.
+fn first_failure(tables: [[field.Fp]; 4], relation: rvm.late.Relation<field.Ef>) -> Option<u64> needs { std.tasks.Tasks } {
+    let (height, size) = (tables[0].len() / rvm.COLS, 1024u64)
+    let found = Vec.filled((height + size - 1) / size, height)
+    std.tasks.par_for_chunks_mut(mut found, 1) { part, mut out =>
+        for r in size * part..std.num.min(size * (part + 1), height) {
+            if evaluate_at(tables, r, relation) != field.Ef.ZERO {
+                out[0] = r
+                break
+            }
+        }
+    }
+    for r in found { if r != height { return .Some(r) } }
+    .None
+}

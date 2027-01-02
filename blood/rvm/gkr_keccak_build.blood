@@ -1,0 +1,242 @@
+/// Record the reduction and its openings in one graph.
+namespace rvm.gkr_keccak
+
+const DOMAIN: [u8] = b"gkr-keccak/statement/v2"
+
+priv fn suffix(mode: gkr_keccak.KeccakMode) -> u8 { if mode == .Keccak256 { 1 } else { 31 } }
+
+/// Keccak-256 of the domain, padding suffix, depth and both digests.
+pub fn public_hash(s: gkr_keccak.Statement) -> [u8; 32] {
+    let data = DOMAIN.to_vec()
+    data.push(suffix(s.mode))
+    data.push(s.depth)
+    data.push_bytes(s.root)
+    data.push_bytes(s.nullifier)
+    rvm.leanvm.hash_literal(data)
+}
+
+/// Fixed shape of a direct membership program.
+@derive(Copy)
+struct Direct { rate: rvm.leanpcs.RateProfile, suffix: u8, depth: u8 }
+
+/// The witness of a successful `verify`.
+priv fn finish(
+    move g: std.sync.Mutex<leanvm_verifier.Graph>, result: Result<(), leanvm_verifier.VerifierError>,
+) -> leanvm_verifier.Witness fails { rvm.RvmError } {
+    leanvm_verifier.Graph.finish(move g, result, false) catch { _ => fail .Relation }
+}
+
+/// Verify a membership proof and record the verification. The key needs no external index or guest image. Rejects an
+/// invalid statement or proof, and skipped lanes of the duplex.
+pub fn record<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    public: gkr_keccak.Statement, proof: gkr_keccak.Proof<transcript.poseidon2.Digest>,
+) -> rvm.leanvm.Recorded<GkrKeccakMembership> fails { rvm.RvmError } {
+    let g = std.sync.Mutex.new(leanvm_verifier.Graph.new(false))
+    let result = provide { leanvm_verifier.Trace.Record(g) } {
+        try gkr_keccak.verify<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, proof)
+    }
+    let w = finish(move g, result)?
+    let rate = rvm.leanpcs.RateProfile.of<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+    let (air, iv) = (GkrKeccakMembership { rate, size: .N25 }, leanpcs.tag32(DOMAIN))
+    let app = Direct { rate, suffix: suffix(public.mode), depth: public.depth }
+    iv[DOMAIN.len()] = app.suffix
+    iv[DOMAIN.len() + 1] = app.depth
+    let bytecode = transcript.poseidon2.Digest { lanes: [field.Fp.ZERO; 4] }
+    rvm.leanvm.Recorded {
+        air, execution: rvm.leanvm.Execution {
+            w: move w, app: .GkrKeccak(app), bytecode, iv, height: air.size.height(), pvh: public_hash(public),
+        },
+    }
+}
+
+/// The program of a direct membership proof.
+fn emit(
+    mut b: rvm.leanvm.Builder, e: rvm.leanvm.Execution, app: Direct,
+) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let sources = b.arithmetic(e.w)
+    statement_rows(mut b, e.w, sources, app)?
+    let roots = b.recorded_roots(e.w)
+    let witness = roots.take()?
+    let literals: Vec<[rvm.leanvm.Port; 24]> = [witness.halves[0], witness.halves[1]]
+    literals.push(b.literal_block(leanvm_verifier.E.new(app.depth.to_u64(), app.suffix.to_u64(), 16).to_bytes()))
+    b.openings(app.rate, e.w, sources, move literals, mut roots, [rvm.leanvm.Table { n: 16, root: witness, paired: .None }])?
+}
+
+/// Hash both digests as the public value, and bind every selector of the wiring to one of their bits.
+priv fn statement_rows(
+    mut b: rvm.leanvm.Builder, w: leanvm_verifier.Witness, sources: [Vec<rvm.leanvm.Port>], app: Direct,
+) fails { rvm.RvmError } {
+    let (data, zero) = (b.literal(DOMAIN), b.zero)
+    data.append_copy(b.literal([app.suffix, app.depth]))
+    let public = rvm.leanvm.Inputs.of(w, .Public)
+    for _ in 0..8u64 {
+        let word = public.take()?
+        if sources[word].len() != 8 { fail .Statement }
+        data.append_copy(sources[word].clone())
+    }
+    // The wiring evaluates the nullifier first, then the root. A selector equals its bit in all eight bytes.
+    for start in [DOMAIN.len() + 34, DOMAIN.len() + 2] {
+        for i in start..start + 32 {
+            for shift in 0..8u64 {
+                let bit = [zero; 8]
+                bit[0] = b.rotate([[data[i], data[i]], [zero, zero]], (8 - shift) % 8, 1)[0]
+                let source = public.take()?
+                if sources[source].len() != 8 { fail .Statement }
+                b.same(sources[source], bit)
+            }
+        }
+    }
+    if !public.is_done() { fail .Statement }
+    b.public_digest(b.keccak(data))
+}
+
+/// Domain word of [[blueprint_hash]], `index/v1` in little-endian.
+const STATEMENT_TAG: u64 = 0x3176_2f78_6564_6e69
+
+/// Canonical Poseidon2 leaf of the domain word and the public inputs in order.
+pub fn blueprint_hash(public: [u64]) -> [u8; 32] {
+    let words: Vec<u64> = [STATEMENT_TAG]
+    for x in public { words.push(x) }
+    leanvm_verifier.hash_leaf(words).encode()
+}
+
+/// Digest of the public words that becomes the public values hash. The choice is part of the fixed program, so each mode
+/// has its own program key.
+@derive(Copy, Eq, Show)
+pub enum PublicHash {
+    /// Canonical Poseidon2 leaf, see [[blueprint_hash]].
+    Poseidon2
+    /// Ethereum Keccak-256, see [[gkr_keccak.blueprint_keccak_hash]]. Contracts recompute it at low cost.
+    Keccak256
+}
+
+/// Digest of the public words in order.
+pub fn PublicHash.digest(h: PublicHash, public: [u64]) -> [u8; 32] {
+    if h == .Poseidon2 { blueprint_hash(public) } else { gkr_keccak.blueprint_keccak_hash(public) }
+}
+
+/// Rows for this many words, of which the tag of Poseidon2 is one.
+fn PublicHash.rows(h: PublicHash, words: u64) -> u64 {
+    let domain = gkr_keccak.BLUEPRINT_KECCAK_DOMAIN.len()
+    match h {
+        // Tag, leaf header, feed, four canonical lanes and four public checks.
+        .Poseidon2 => 12 + 3 * ((words + 8) / 9) + (8 * words + 11) / 12
+        // Domain, sponge and four public checks.
+        .Keccak256 => domain / 8 + rvm.leanvm.keccak_rows(domain + 8 * (words - 1)) + 4
+    }
+}
+
+/// The immutable program of an indexed circuit.
+struct Indexed {
+    rate: rvm.leanpcs.RateProfile
+    hash: PublicHash
+    commitment: [u8; 40]
+    header: [u8; 24]
+    committed_n: u64
+    public_count: u64
+}
+
+/// Verify an indexed proof and record the paired opening and both reductions. Index root and circuit identity take the
+/// places of guest root and IV. The fixed columns bind them too.
+///
+/// Without a `size`, takes the smallest one that holds every row. Rows depend only on key and hash, so all proofs of a
+/// circuit get the same size. Rejects invalid proofs, unsupported transcripts and tables that are too large.
+pub fn record_blueprint<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    vk: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>, public: [u64],
+    proof: gkr_keccak.SuccinctProof<transcript.poseidon2.Digest>, hash: PublicHash, size: Option<BlueprintSchedule>,
+) -> rvm.leanvm.Recorded<GkrKeccakMembership> fails { rvm.RvmError } {
+    // New programs distribute products over short sums.
+    let g = std.sync.Mutex.new(leanvm_verifier.Graph.new(true))
+    let result = provide { leanvm_verifier.Trace.Record(g) } {
+        try vk.verify_succinct<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, proof)
+    }
+    let w = finish(move g, result)?
+    let app = Indexed {
+        rate: rvm.leanpcs.RateProfile.of<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?, hash,
+        commitment: vk.commitment(), header: vk.header().to_bytes(), committed_n: vk.committed_n(), public_count: vk.public_count(),
+    }
+    let rows = rows_of(w, app)?
+    let .Some(chosen) = (if size.is_some() { size } else { BlueprintSchedule.for_rows(rows) }) else { fail .Statement }
+    if rows > chosen.height() { fail .Statement }
+    let (air, iv): (GkrKeccakMembership, [u8; 32]) = (GkrKeccakMembership { rate: app.rate, size: chosen }, [0; 32])
+    let _ = std.slice.copy_from(mut iv, app.commitment[..32])
+    rvm.leanvm.Recorded {
+        air, execution: rvm.leanvm.Execution {
+            w: move w, app: .Blueprint(move app), bytecode: vk.index_root(), iv, height: chosen.height(), pvh: hash.digest(public),
+        },
+    }
+}
+
+/// Number of pairs that the graph of an execution checks for equality.
+pub fn equalities(e: rvm.leanvm.Execution) -> u64 { e.w.checks.len() }
+
+/// Exact number of rows, without the tables. Rejects a recording that does not match the key.
+fn rows_of(w: leanvm_verifier.Witness, app: Indexed) -> u64 fails { rvm.RvmError } {
+    let rows = leanvm_verifier.RANGE + 1 + (w.wires.len() + 3) / 4 + (w.checks.len() + 3) / 4
+    let words = 1u64
+    for c in w.cells {
+        if c.input == .Some(.Public) { words += 1 }
+        rows += if c.carries is .Some(carry) { (carry.len() + 23) / 24 } else if c.input.is_none() { 4 * c.width } else { c.width }
+    }
+    // The tag is the first word.
+    if words - 1 != app.public_count { fail .Statement }
+    rows += app.hash.rows(words)
+    // The key and header of the application, then the fixed root of the index and its canonical copy.
+    rows += 18 + 6 + 4 * w.digests.len() + 2 + 2 * w.tags.len() + 2 * w.draws.len()
+    for message in w.messages {
+        rows += match message {
+            .Start => fail .Statement
+            .Duplex(block) => 3 + 2 * block.len()
+            .Nonce(_) => 6
+        }
+    }
+    let config = rvm.leanvm.config_of(app.rate, app.committed_n)?
+    for i in 0..std.num.min(config.fold_grind.len(), config.folds.len()) {
+        let bits = config.fold_grind[i].to_u64()
+        if bits == 0 || bits == 17 { continue }
+        rows += config.folds[i] * ((bits / 8 + 3) / 4 + if bits % 8 == 0 { 0 } else { 2 })
+    }
+    for q in w.queries { rows += 2 + (q.bits + 7) / 8 }
+    for path in w.paths {
+        let size = 8 * path.words.len()
+        rows += 5 + 5 * path.siblings.len() + 3 * ((size + 71) / 72) + (size + 11) / 12
+    }
+    rows
+}
+
+/// The program of an indexed circuit.
+fn emit_indexed(
+    mut b: rvm.leanvm.Builder, e: rvm.leanvm.Execution, app: Indexed,
+) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let sources = b.arithmetic(e.w)
+    let bytes = if app.hash == .Poseidon2 { b.literal_word(STATEMENT_TAG) } else { b.literal(gkr_keccak.BLUEPRINT_KECCAK_DOMAIN) }
+    for id in rvm.leanvm.Inputs.of(e.w, .Public).ids {
+        if sources[id].len() != 8 { fail .Statement }
+        bytes.append_copy(sources[id].clone())
+    }
+    if app.hash == .Poseidon2 {
+        let leaf = b.leaf(bytes)
+        for i in 0..4u64 {
+            let (_, lane) = b.canonical(leaf[i].value, .Some(leaf[i]), .Plain)
+            let reversed = lane[..].to_vec()
+            reversed.reverse()
+            b.public_lane(i, reversed)
+        }
+    } else {
+        b.public_digest(b.keccak(bytes))
+    }
+    let roots = b.recorded_roots(e.w)
+    let witness = roots.take()?
+    let index = b.fixed_root(e.bytecode)
+    let literals: Vec<[rvm.leanvm.Port; 24]> = []
+    for i in 0..5u64 {
+        let word: [u8; 24] = [0; 24]
+        let _ = std.slice.copy_from(mut word[..8], app.commitment[8 * i..8 * i + 8])
+        literals.push(b.literal_block(word))
+    }
+    literals.push(b.literal_block(app.header))
+    for half in witness.halves { literals.push(half) }
+    let table = rvm.leanvm.Table { n: app.committed_n, root: witness, paired: .Some(index) }
+    b.openings(app.rate, e.w, sources, move literals, mut roots, [table])?
+    if b.rows() != rows_of(e.w, app)? { fail .Statement }
+}

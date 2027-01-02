@@ -9,22 +9,36 @@ namespace rvm
 pub enum Machine {
     /// The generic machine.
     Generic(Layout)
+    /// The generic machine with a second transcript.
+    Aggregate(rvm.aggregate.Aggregate)
+    /// The generic machine with four transcripts.
+    Aggregate4(rvm.aggregate.Aggregate4)
 }
 
 /// Block sizes, which fix the shape of all tables.
-pub fn Machine.layout(m: Machine) -> Layout { match m { .Generic(l) => l } }
+pub fn Machine.layout(m: Machine) -> Layout { match m { .Generic(l) => l, .Aggregate(a) => a.layout, .Aggregate4(a) => a.layout } }
 
 /// [[Air.selectors_at_row]] of the machine.
-pub fn Machine.selectors_at_row(m: Machine, row: u64) -> [field.Ef; 24] { match m { .Generic(l) => Air.selectors_at_row(l, row) } }
+pub fn Machine.selectors_at_row(m: Machine, row: u64) -> [field.Ef; 24] {
+    match m {
+        .Generic(l) => Air.selectors_at_row(l, row)
+        .Aggregate(a) => a.selectors_at_row(row)
+        .Aggregate4(a) => a.selectors_at_row(row)
+    }
+}
 
 /// [[Air.terms]] of the machine.
 pub fn Machine.terms(m: Machine, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>) -> Terms<field.Ef> {
-    match m { .Generic(l) => l.terms(row, s, r) }
+    match m { .Generic(l) => l.terms(row, s, r), .Aggregate(a) => a.terms(row, s, r), .Aggregate4(a) => a.terms(row, s, r) }
 }
 
 /// [[Air.constraints]] of the machine with its `aux` table.
 pub fn Machine.evaluate(m: Machine, row: Row<field.Ef>, s: [field.Ef; 24], r: Relation<field.Ef>) -> field.Ef {
-    match m { .Generic(l) => l.constraints(row, s, r, .None) }
+    match m {
+        .Generic(l) => l.constraints(row, s, r, .None)
+        .Aggregate(a) => a.constraints(row, s, r, .None)
+        .Aggregate4(a) => a.constraints(row, s, r, .None)
+    }
 }
 
 /// Inputs to a lookup table with an exclusive bus prefix in columns `0..3`.

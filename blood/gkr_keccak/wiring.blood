@@ -577,8 +577,10 @@ pub fn Game.membership_wiring<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
     }
     weights[32] = all.mul(factor)
     for i in 8..25u64 { weights[i] = weights[32].mul(m.mix[32 + i]) }
+    // A recorder orders the terms of a sum by their creation, so this order is part of the registered program.
+    let parity = all.add(path).mul(m.mix[65])
     let broadcast = all.mul(m.mix[66])
-    weights[25] = factor.mul(all.add(path).mul(m.mix[65]).add(broadcast)).add(broadcast.mul(z[0]))
+    weights[25] = factor.mul(parity.add(broadcast)).add(broadcast.mul(z[0]))
     g.ledger.finish(sc.claim.add(m.evaluate(lanes, weights)), m.form(lanes, weights))
     let (powers, mix) = (leanvm_verifier.powers(g.sample(), 32), [zero(); 32])
     for i in 0..30u64 { mix[i] = powers[i] }

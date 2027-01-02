@@ -102,6 +102,7 @@ pub fn run() {
     crate::client_proofs::vectors();
     crate::cores::vectors();
     crate::rvm::vectors();
+    crate::bridges::vectors();
 }
 
 fn statement() {

@@ -1,0 +1,225 @@
+/// Incremental n25 replay for negative tests. Only leaf payloads change, so neither Fiat-Shamir challenges nor
+/// authentication siblings do. The entire main table is rebuilt, with all paths and range counts. Unchanged lifts and local
+/// fractions stay, and corrections of the running sums reach every row between two changes in both late tables.
+namespace rvm.leanvm
+
+struct Replay { t: Tables, state: Arithmetic, words: Vec<[u64; 3]>, q: Vec<field.Ef> }
+
+fn Replay.new(exec: Execution) -> Replay needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (relation, base, words): (rvm.late.Relation<field.Ef>, rvm.late.BaseTables, Vec<[u64; 3]>) = (relation_of(exec), exec.compile(false)?, [])
+    let FirstTable { table, state } = exec.first_trace(columns_of(base), relation.point)?
+    let second = second_trace(columns_of(base), relation.point, table, relation.bus)?
+    for c in exec.w.cells { words.push(c.word) }
+    let q = exec.quotients(relation.point.early.rho)
+    Replay { t: Tables { base: move base, first: move table, second: move second, relation }, state: move state, words, q }
+}
+
+fn lift_of(wires: [leanvm_verifier.Wire], words: [[u64; 3]]) -> leanvm_verifier.Lift {
+    let (products, linear): (Vec<([u64; 3], [u64; 3])>, Vec<[u64; 3]>) = ([], [])
+    for wire in wires { if wire.right is .Some(right) { products.push((words[wire.left], words[right])) } else { linear.push(words[wire.left]) } }
+    leanvm_verifier.lift(products, linear)
+}
+
+fn is_changed(wire: leanvm_verifier.Wire, dirty: [bool]) -> bool { dirty[wire.left] || if wire.right is .Some(i) { dirty[i] } else { false } }
+
+/// Nodes are topologically ordered. Replace all weighted quotient coefficients of each affected node, even if its binary
+/// output cancels. Gives the rows that change.
+fn Replay.relift(mut z: Replay, mut exec: Execution) -> Vec<u64> needs { std.test.Asserts } {
+    let (dirty, words): (Vec<bool>, Vec<[u64; 3]>) = ([], [])
+    for id in 0..exec.w.cells.len() {
+        words.push(exec.w.cells[id].word)
+        dirty.push(words[id] != z.words[id])
+        assert !dirty[id] || exec.w.cells[id].input == .Some(.Leaf)
+    }
+    let (from, index, wires) = (0u64, 0u64, exec.w.wires.len())
+    while from < wires {
+        let (id, to, touched) = (exec.w.wires[from].output, from, false)
+        while to < wires && exec.w.wires[to].output == id {
+            touched = touched || is_changed(exec.w.wires[to], dirty)
+            to += 1
+        }
+        if touched {
+            dirty[id] = true
+            let before = lift_of(exec.w.wires[from..to], z.words)
+            let after = lift_of(exec.w.wires[from..to], words)
+            assert before.output == exec.w.cells[id].word
+            exec.w.quotients[index] = after.quotient
+            exec.w.cells[id].word = after.output
+            exec.w.cells[id].carries = .Some(after.carries[..64 * exec.w.cells[id].width].to_vec())
+            words[id] = after.output
+            let weight = z.state.powers[id]
+            for i in 0..rvm.late.QUOTIENT { z.q[i] = z.q[i].add(weight.scale(signed(after.quotient[i] - before.quotient[i]))) }
+        }
+        from = to
+        index += 1
+    }
+    z.words = move words
+    let (rows, at): (Vec<u64>, u64) = ([], 0)
+    for i in 0..exec.w.cells.len() {
+        let c: view leanvm_verifier.Cell = exec.w.cells[i]
+        let len = if c.carries.is_some() { (64 * c.width + 23) / 24 } else { c.width }
+        if dirty[i] { for r in at..at + len { rows.push(r) } }
+        at += len
+    }
+    for i in 0..wires { if is_changed(exec.w.wires[i], dirty) { rows.push(at + i / 4) } }
+    at += (wires + 3) / 4
+    for i in 0..exec.w.checks.len() {
+        let (x, y) = exec.w.checks[i]
+        if dirty[x] || dirty[y] { rows.push(at + i / 4) }
+    }
+    rows
+}
+
+/// Differences of the next row's running sum and this one's.
+fn step_of(table: [field.Fp], r: u64, col: u64) -> field.Ef { load(table, r + 1, col).sub(load(table, r, col)) }
+
+/// Add `delta` to the running sum at `col` from row `from` to row `to`.
+fn shift_sum(mut table: [field.Fp], col: u64, from: u64, to: u64, delta: field.Ef) {
+    for i in 0..3u64 {
+        if delta.c[i] == field.Fp.ZERO { continue }
+        for at in (col + i) * HEIGHT + from..(col + i) * HEIGHT + to + 1 { table[at] = table[at].add(delta.c[i]) }
+    }
+}
+
+/// Rows whose main columns differ.
+fn changed_rows(old: [field.Fp], new: [field.Fp]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let (size, blocks) = (256u64, old.len() / 256)
+    let marks = Vec.filled(blocks, false)
+    std.tasks.par_for_chunks_mut(mut marks, 4096) { part, mut out =>
+        for i in 0..out.len() {
+            let at = size * (4096 * part + i)
+            out[i] = old[at..at + size] != new[at..at + size]
+        }
+    }
+    let rows: Vec<u64> = []
+    for i in 0..blocks { if marks[i] { for at in size * i..size * (i + 1) { if old[at] != new[at] { rows.push(at % HEIGHT) } } } }
+    rows
+}
+
+/// The number of failing rows with an equality of cells, with a sum of lanes, and of any other kind. `exact` compares every
+/// coefficient and every cell with a clean build.
+fn Replay.scan(
+    mut z: Replay, mut exec: Execution, exact: bool,
+) -> [u64; 3] needs { std.test.Asserts, std.tasks.Tasks } fails { rvm.RvmError } {
+    let (rows, a, old) = (z.relift(mut exec), rvm.Native {}, z.t.relation.point)
+    let point = rvm.late.Point.new(mut a, old.early, old.z, old.w, z.q)
+    assert point.quotient != old.quotient
+    z.t.relation.point = point
+    let fresh = exec.compile(!exact)?
+    assert fresh.wiring == z.t.base.wiring
+    assert !exact || fresh.fixed == z.t.base.fixed
+    rows.append_copy(changed_rows(z.t.base.main, fresh.main))
+    rows.sort()
+    rows.dedup()
+    z.t.base.main = take_main(move fresh)
+    let (delta, start) = ([field.Ef.ZERO, old.quotient.sub(point.quotient), field.Ef.ZERO], 1u64)
+    for r in rows {
+        let prior = [step_of(z.t.first, r, 0), step_of(z.t.first, r, 3), step_of(z.t.second, r, 0)]
+        let (one, two): ([field.Ef; 16], [field.Ef; 9]) = ([field.Ef.ZERO; 16], [field.Ef.ZERO; 9])
+        first_rows(mut one[..], columns_of(z.t.base), r, point)
+        assert one[15] != POLE
+        z.state.rho = load(z.t.first, r, 6)
+        z.state.sum = field.Ef.ZERO
+        z.state.row(mut z.t.first, r, columns_of(z.t.base), one, point.early.rho)
+        if z.t.base.fixed[WIRE * HEIGHT + r] == field.Fp.ZERO { for i in 0..12u64 { store(mut z.t.first, r, 15 + 3 * i, one[i]) } }
+        if z.t.base.fixed[END * HEIGHT + r] == field.Fp.ONE {
+            let id = z.t.base.fixed[12 * HEIGHT + r].to_u64() - 1
+            let (value, power) = (z.state.values.try_pop(), z.state.powers.try_pop())
+            assert power == .Some(z.state.powers[id])
+            z.state.values[id] = value ?? field.Ef.ZERO
+        }
+        second_rows(mut two[..], columns_of(z.t.base), r, point, z.t.first, z.t.relation.bus)
+        assert two[8] != POLE
+        for i in 0..7u64 { store(mut z.t.second, r, 3 + 3 * i, two[i]) }
+        shift_sum(mut z.t.first, 0, start, r, delta[0])
+        shift_sum(mut z.t.first, 3, start, r, delta[1])
+        shift_sum(mut z.t.second, 0, start, r, delta[2])
+        let next = [one[12], z.state.sum, two[7]]
+        for i in 0..3u64 { delta[i] = delta[i].add(next[i].sub(prior[i])) }
+        start = r + 1
+    }
+    assert delta == [field.Ef.ZERO; 3]
+    if exact {
+        assert z.q == exec.quotients(point.early.rho)
+        let FirstTable { table, .. } = exec.first_trace(columns_of(z.t.base), point)?
+        assert table == z.t.first
+        assert second_trace(columns_of(z.t.base), point, table, z.t.relation.bus)? == z.t.second
+    }
+    // A constant shift of a running sum cancels in every interior transition. Scan both endpoints and both sides of each
+    // change.
+    let seen: Vec<u64> = [0, z.t.base.rows - 1, HEIGHT - 1]
+    for r in rows {
+        seen.push(r - 1)
+        seen.push(r)
+    }
+    seen.sort()
+    seen.dedup()
+    let failures = [0u64; 3]
+    for r in seen {
+        let open = z.t.open(r)
+        if z.t.holds(open) { continue }
+        let equality = open[WIRE] == field.Ef.ONE && std.slice.any(open[36..40], { x => x == field.Ef.ONE })
+        failures[if equality { 0 } else if open[ADD] == field.Ef.ONE { 1 } else { 2 }] += 1
+    }
+    failures
+}
+
+fn take_main(move base: rvm.late.BaseTables) -> Vec<field.Fp> {
+    let rvm.late.BaseTables { main, .. } = move base
+    main
+}
+
+/// A leaf cell and its offset in the proof.
+@derive(Copy)
+struct Case { cell: u64, offset: u64 }
+
+/// The last level of the execution's commitment opens 18 rows of 16 extension elements. Leaves come from the back of the
+/// proof, outside the absorbed transcript. Each complete row is found in the proof before any field changes.
+fn leaf_cases(exec: Execution, proof: [u8]) -> Vec<Case> needs { std.test.Asserts } fails { rvm.RvmError } {
+    let (leaves, cases): (Inputs, Vec<Case>) = (Inputs.of(exec.w, .Leaf), [])
+    for i in 0..129u64 {
+        let words: view Vec<u64> = exec.w.paths[i].words
+        let (width, ids): (u64, Vec<u64>) = (if i < 56 { 1 } else { 3 }, [])
+        for _ in 0..words.len() / width { ids.push(leaves.take()?) }
+        if i < 56 + 32 + 23 { continue }
+        let (image, places): (Vec<u8>, Vec<u64>) = ([], [])
+        for w in words { image.push_u64_le(w) }
+        for at in 0..proof.len() - image.len() + 1 { if proof[at] == image[0] && proof[at..at + image.len()] == image[..] { places.push(at) } }
+        assert places.len() == 1
+        for j in 0..ids.len() {
+            assert exec.w.cells[ids[j]].word[..] == words[3 * j..3 * j + 3]
+            cases.push(Case { cell: ids[j], offset: places[0] + 24 * j })
+        }
+    }
+    cases
+}
+
+fn is_wrong_root(guest: leanvm_verifier.Bytecode, claims: leanvm_verifier.AggregateClaims, proof: [u8]) -> bool {
+    let result = provide { leanvm_verifier.Trace.Off } { try leanvm_verifier.verify_aggregate(guest, claims, proof) }
+    result == .Err(.MerkleRootMismatch)
+}
+
+@tag("slow")
+@timeout(ms: 900_000)
+test "every changed leaf breaks an equality and the root, as in the verifier" {
+    provide { std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off } {
+        let (proof, exec) = (leanvm_verifier.fixture("leanvm.proof")?, execution_of("leanvm")?)
+        let all = leaf_cases(exec, proof)?
+        assert all.len() == 18 * 16
+        let (guest, claims, jobs) = (leanvm_verifier.guest()?, leanvm_verifier.claims_of("leanvm.claims")?, Vec.from_fn<u64>(256, { i => i }))
+        let refused = std.tasks.par_map_dynamic(jobs, 1) { i =>
+            let (at, bit) = (all[i], (i * 73 + 17) % 192)
+            is_wrong_root(guest, claims, flipped(proof, at.offset + bit / 8, bit % 8))
+        }
+        let z = Replay.new(exec)?
+        for i in 0..256u64 {
+            assert refused[i]
+            let (at, bit) = (all[i], (i * 73 + 17) % 192)
+            exec.w.cells[at.cell].word[bit / 64] ^= 1u64 << (bit % 64)
+            // The false folded equality and the recomputed path's root fail. No stale arithmetic, bus, range or other hash
+            // constraint does.
+            assert z.scan(mut exec, i == 0)? == [1, 1, 0]
+            exec.w.cells[at.cell].word[bit / 64] ^= 1u64 << (bit % 64)
+        }
+    }
+}

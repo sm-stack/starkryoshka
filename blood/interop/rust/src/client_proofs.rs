@@ -4,6 +4,7 @@ use crate::{
     client::{chain, standard_signature},
     entropy,
     exchange::record,
+    leanvm::witness_lines,
     vectors::{Rng, hashed, line},
 };
 use rayon::prelude::*;
@@ -13,6 +14,7 @@ use starkryoshka_leanpcs::{
     pcs_statement,
     prover::{PublicTable, commit, open, open_batched},
     schedule, shake320, sponge_block, verify, verify_batched,
+    witness::{generate_compact, generate_leanpcs},
 };
 use starkryoshka_sdk::{
     Blueprint, BlueprintVk, GkrKeccakMembership, Inputs, KeccakMode, Proof, Secret, Statement,
@@ -42,7 +44,7 @@ fn evaluate(words: &[u64], point: &[E]) -> E {
     starkryoshka_leanpcs::multilinear_eval(&table, point).unwrap()
 }
 
-fn secret(rng: &mut Rng, depth: usize) -> Secret {
+pub fn secret(rng: &mut Rng, depth: usize) -> Secret {
     Secret {
         secret: rng.digest(),
         siblings: (0..depth).map(|_| rng.digest()).collect(),
@@ -64,7 +66,7 @@ fn mode(i: usize) -> KeccakMode {
 const SPEND_DEPTH: usize = 8;
 const NAMES: [&str; 3] = ["spend", "chain", "sphincs"];
 /// A transfer, 64 chained hashes and the verifier of leanSPHINCS.
-fn circuits() -> &'static [Blueprint; 3] {
+pub fn circuits() -> &'static [Blueprint; 3] {
     static CIRCUITS: OnceLock<[Blueprint; 3]> = OnceLock::new();
     CIRCUITS.get_or_init(|| {
         [
@@ -83,7 +85,7 @@ fn tag(name: &[u8; 8]) -> u64 {
     u64::from_le_bytes(*name)
 }
 /// Inputs of a random transfer.
-fn transfer(rng: &mut Rng) -> (Inputs, Vec<u64>) {
+pub fn transfer(rng: &mut Rng) -> (Inputs, Vec<u64>) {
     let mut four = || -> [u64; 4] { core::array::from_fn(|_| rng.next()) };
     let (secret, salt) = (four(), four());
     let note = |owner: &[u64; 4], amount: u64, salt: &[u64; 4]| {
@@ -118,6 +120,34 @@ pub fn prove(seed: u64) {
     suite::<Poseidon2Rate4>("rate4", &mut rng);
     suite::<Poseidon2Goldilocks>("rate16", &mut rng);
     suite::<Shake256_320>("shake", &mut rng);
+    graphs::<Poseidon2Rate4>("rate4", &mut rng);
+    graphs::<Poseidon2Goldilocks>("rate16", &mut rng);
+}
+
+/// Every cell of recorded verifications. Their graph is the program of a bridge, and depends on the order in which a verifier
+/// computes: paths with each batch size, then circuits with few and with many permutations.
+fn graphs<H: HashSuite>(name: &str, rng: &mut Rng) {
+    for depth in [0, 1, 2, 6, 14, 30, 32] {
+        let w = secret(rng, depth);
+        let s = GkrKeccakMembership::statement(mode(depth % 4 / 2), &w).unwrap();
+        let proof = prove_membership::<H>(&s, &w).unwrap();
+        let graph = generate_leanpcs(false, || verify_membership(&s, &proof));
+        witness_lines(&format!("gkr.{name}.{depth}"), &graph.unwrap());
+    }
+    let start = rng.next();
+    let (many, chained, end) = chain(13, start);
+    let (_, signature, signed) = standard_signature();
+    let (spent, public) = transfer(rng);
+    for (label, circuit, inputs, public) in [
+        ("spend", &circuits()[0], spent, public),
+        ("sphincs", &circuits()[2], signature, signed),
+        ("many", &many, chained, end),
+    ] {
+        let key = circuit.preprocess::<H>().unwrap();
+        let (vk, proof) = (key.vk(), key.prove_succinct(&inputs, &public).unwrap());
+        let graph = generate_compact(|| vk.verify_succinct(&public, &proof));
+        witness_lines(&format!("gkr.{name}.{label}"), &graph.unwrap());
+    }
 }
 
 fn suite<H: HashSuite>(name: &str, rng: &mut Rng) {

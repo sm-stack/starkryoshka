@@ -2,13 +2,13 @@
 /// same bytes.
 namespace interop.rvm
 
-priv fn words(values: [u64]) -> Vec<u8> {
+fn words(values: [u64]) -> Vec<u8> {
     let out: Vec<u8> = []
     for x in values { out.push_u64_be(x) }
     out
 }
 
-priv fn sizes(l: rvm.Layout) -> Vec<u8> { words(l.sizes()) }
+fn sizes(l: rvm.Layout) -> Vec<u8> { words(l.sizes()) }
 
 priv fn cubic(values: [field.Ef]) -> Vec<u8> { interop.vectors.encode(values) }
 
@@ -19,7 +19,7 @@ fn statement_bytes(public: statement.PublicInputs) -> Vec<u8> {
     out
 }
 
-priv fn late_bytes(key: rvm.late.Key) -> Vec<u8> {
+fn late_bytes(key: rvm.late.Key) -> Vec<u8> {
     let out = key.bytecode.encode()[..].to_vec()
     out.push_bytes(key.iv)
     out.push_bytes(key.fixed.root.encode())
@@ -371,6 +371,8 @@ priv fn policy_of(name: str, log: u64) -> Option<rvm.Policy> {
         "adapter" => .Some(rvm.Policy.BRIDGE_N22)
         "shrink" => .Some(rvm.Policy.SHRINK_N20)
         "core" => .Some(rvm.Policy.CORE_SHRINK_N19)
+        "agg_bridge" => .Some(rvm.Policy.AGG_BRIDGE_N22)
+        "agg_shrink" => .Some(rvm.Policy.AGG_SHRINK_N20)
         _ => .None
     }
 }
@@ -379,7 +381,7 @@ priv fn counter_key() -> rvm.Key<rvm.example.Counter> {
     rvm.Key { policy: rvm.Policy.insecure_test_only(8), layout: rvm.example.Counter { row_log: 8 }, program: rvm.example.PROGRAM }
 }
 
-priv fn generic_record(mut out: str, name: str, key: rvm.Key<rvm.Layout>, public: statement.PublicInputs, bytes: [u8]) {
+fn generic_record(mut out: str, name: str, key: rvm.Key<rvm.Layout>, public: statement.PublicInputs, bytes: [u8]) {
     interop.exchange.record(mut out, "rvm.$name", [statement_bytes(public), key.program.encode(), sizes(key.layout), bytes])
 }
 
@@ -624,15 +626,17 @@ priv fn read_layout(b: [u8]) -> Option<rvm.Layout> {
     .Some(interop.machine.layout(s))
 }
 
-priv fn read_late(shape: [u8], key: [u8]) -> Option<(interop.machine.Late, rvm.late.Key)> {
-    if shape.len() != 1 || key.len() != 104 { return .None }
+fn read_late_key(key: [u8]) -> Option<rvm.late.Key> {
+    if key.len() != 104 { return .None }
     let (bytecode, iv, root) = (interop.exchange.lanes(key[..32])?, [0u8; 32], interop.exchange.lanes(key[64..96])?)
     let _ = std.slice.copy_from(mut iv, key[32..64])
     let first = field.Fp.from_be_bytes(interop.exchange.eight(key[96..])?)?
-    .Some((
-        interop.machine.Late { shape: shape[0], schedule: interop.machine.SMALL },
-        rvm.late.Key { bytecode, iv, fixed: rvm.late.Commitment { root, first } },
-    ))
+    .Some(rvm.late.Key { bytecode, iv, fixed: rvm.late.Commitment { root, first } })
+}
+
+priv fn read_late(shape: [u8], key: [u8]) -> Option<(interop.machine.Late, rvm.late.Key)> {
+    if shape.len() != 1 { return .None }
+    .Some((interop.machine.Late { shape: shape[0], schedule: interop.machine.SMALL }, read_late_key(key)?))
 }
 
 /// Whether a record of this module holds. None for a malformed one.

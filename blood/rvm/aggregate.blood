@@ -1,0 +1,363 @@
+/// Flat aggregation: one proof that verifies two or four normalized proofs.
+///
+/// A child is a proof under `Policy.AGG_SHRINK_N20` and `Layout.SHRINK_N20`. All children have this shape, whatever their
+/// programs, keys and zkVMs are. The aggregate runs on `2^16` rows and is shrunk onto the unchanged `Layout.SHRINK_N20`, so
+/// the fixed core and the L1 verifier see an ordinary statement:
+///
+/// ```text
+/// (ZkVmId.Aggregate, AGGREGATE_VKEY_V1, H)
+/// ```
+///
+/// `H` is [[aggregate_public_hash]] of the ordered [[AggregateLeaf]]s. The circuit computes each leaf from the statement that
+/// the child proves. The chain of the aggregate is therefore the same for all children.
+///
+/// Every child was proved with its own transcript. The generic machine starts one transcript, so [[Aggregate]] is a relation
+/// of its own that also fixes where the second one starts. [[Aggregate4]] fixes three such places. Both prove the same kind
+/// of statement. Their programs, and so their L1 keys, differ, and the commitment contains the number of leaves.
+namespace rvm.aggregate
+
+/// Program key in the statement of every aggregate. Its lanes are canonical.
+pub const AGGREGATE_VKEY_V1: [u8; 32] = tag32("starkryoshka/rvm/aggregate/v1")
+/// Domain tag of the batch commitment.
+pub const AGG_LEAF_V1: field.Fp = field.Fp.from_u64(0x4147_474c_0000_0001)
+
+/// Last program of a `ZkVmId.LeanVm` leaf chain with an N25 first proof.
+///
+/// It verifies a bridge of the layout that these chains share, and only under `Policy.AGG_BRIDGE_N22`. A leaf chain that ends
+/// in it therefore has the bridge that the security bound requires. It says nothing about the client, nor about the work of
+/// the first proof, see [[Aggregate4.admits]].
+pub const AGG_SHRINK_PROGRAM: transcript.poseidon2.Digest =
+    digest(0xeb65_bf07_d65b_2171, 0x4332_1c04_468e_5bce, 0x456c_91d2_4bd5_0751, 0xc8d7_c337_ceaa_4d29)
+/// [[AGG_SHRINK_PROGRAM]] for an N26 first proof, whose bridge is larger.
+pub const AGG_SHRINK_N26_PROGRAM: transcript.poseidon2.Digest =
+    digest(0xfa4a_4c73_615f_d8e9, 0x90a2_a902_866e_012e, 0x4c3f_d2a6_afad_b5cb, 0xaef4_5529_160d_0ded)
+
+fn digest(a: u64, b: u64, c: u64, d: u64) -> transcript.poseidon2.Digest {
+    transcript.poseidon2.Digest { lanes: [field.Fp.from_u64(a), field.Fp.from_u64(b), field.Fp.from_u64(c), field.Fp.from_u64(d)] }
+}
+
+/// A name padded with zeros.
+fn tag32(name: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..name.len() { out[i] = name.byte(i) }
+    out
+}
+
+/// The generic machine with a second transcript.
+///
+/// The capacity of transcript block `restart` is that of an empty transcript, `[TRANSCRIPT_TAG, 0, 0, 0]`. Every other
+/// constraint and lookup is the one of `Layout`. The restart belongs to the protocol description.
+@derive(Copy, Eq, Show)
+pub struct Aggregate {
+    /// Block sizes of the machine.
+    pub layout: rvm.Layout
+    /// Transcript permutations of the first child.
+    pub restart: u64
+}
+
+/// The key that every aggregate is proved for.
+pub const Aggregate.KEY: rvm.Key<Aggregate> = rvm.Key {
+    policy: rvm.Policy.AGG_BRIDGE_N22,
+    layout: Aggregate {
+        layout: rvm.Layout {
+            row_log: 16, hash: 1012, transcript: 403, chain: 2874, base_folds: 60, ext_folds: 93, digits: 290, equality: 266,
+            dots: 1012, sboxes: 75, gates: 1019, constants: 17, memory: 792,
+        },
+        restart: 201,
+    },
+    program: digest(17_511_214_228_234_945_196, 2_059_350_146_278_432_644, 11_962_646_444_481_886_034, 5_218_216_581_694_596_672),
+}
+
+/// Program digest of the machine that shrinks an aggregate.
+pub const Aggregate.SHRINK_PROGRAM: transcript.poseidon2.Digest =
+    digest(1_077_901_314_968_356_570, 16_238_981_973_310_742_941, 18_030_711_279_875_482_744, 5_976_194_668_578_874_944)
+
+/// Programs of the chain to register for `ZkVmId.Aggregate`.
+pub fn Aggregate.programs() -> [transcript.poseidon2.Digest; 2] { [Aggregate.KEY.program, Aggregate.SHRINK_PROGRAM] }
+
+/// Statement that an aggregate of these leaves proves. Propagates [[aggregate_public_hash]].
+pub fn Aggregate.statement(leaves: [AggregateLeaf; 2]) -> statement.PublicInputs fails { rvm.RvmError } { batch(leaves)? }
+
+/// Statement that the L1 verifier accepts for an aggregate of these leaves. Propagates [[aggregate_public_hash]].
+pub fn Aggregate.l1_statement(leaves: [AggregateLeaf; 2]) -> statement.PublicInputs fails { rvm.RvmError } {
+    l1_batch(Aggregate.programs(), leaves)?
+}
+
+/// Third row of the permutation before transcript block `block`.
+fn turn(l: rvm.Layout, block: u64) -> u64 { 3 * (l.hash + block) + 2 }
+
+/// Selectors of the generic machine, with `sel.HASH_LAST` also on the row before every restart.
+fn marked_at_row(l: rvm.Layout, restarts: [u64], row: u64) -> [field.Ef; 24] {
+    let s = rvm.selectors_at_row(l, row)
+    for block in restarts { if row == turn(l, block) { s[rvm.sel.HASH_LAST] = field.Ef.ONE } }
+    s
+}
+
+/// [[marked_at_row]] at a verifier point.
+fn marked_at_point<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, l: rvm.Layout, restarts: [u64], point: [V],
+) -> [V; 24] {
+    let s = rvm.selectors_at_point(mut a, l, point)
+    for block in restarts {
+        let restart = rvm.row_at_point(mut a, point, turn(l, block))
+        s[rvm.sel.HASH_LAST] = a.sum([s[rvm.sel.HASH_LAST], restart])
+    }
+    s
+}
+
+/// Selector of the row that ends the program hash. Of the marked rows it is the first. Each factor is a line in the row index
+/// that is one there and zero at its restart.
+fn hash_end<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, l: rvm.Layout, restarts: [u64], s: [V; 24],
+) -> V {
+    let end = s[rvm.sel.HASH_LAST].clone()
+    for block in restarts {
+        let scale = rvm.small(3 * block).inv() ?? field.Fp.ZERO
+        let line = a.base(scale.mul(rvm.small(turn(l, block))))
+        let line = a.linear([(scale.neg(), s[rvm.sel.INDEX])], line)
+        end = a.mul(end, line)
+    }
+    end
+}
+
+/// Block sizes, then the restarts.
+fn identity(l: rvm.Layout, restarts: [u64]) -> Vec<u8> {
+    let out = l.id()
+    for block in restarts { out.push_u64_be(block) }
+    out
+}
+
+/// Whether the restarts increase strictly from block zero, where the first child starts.
+fn placed(l: rvm.Layout, restarts: [u64]) -> bool {
+    let last = 0u64
+    for block in restarts {
+        if block <= last { return false }
+        last = block
+    }
+    rvm.Layout.is_valid(l) && last < l.transcript
+}
+
+impl rvm.Air for Aggregate {
+    fn row_log(m: Aggregate) -> u64 { m.layout.row_log }
+    fn is_valid(m: Aggregate) -> bool { placed(m.layout, [m.restart]) }
+    fn id(m: Aggregate) -> Vec<u8> { identity(m.layout, [m.restart]) }
+    fn tag(m: Aggregate) -> str { "starkryoshka/rvm/aggregate-2/v1" }
+    fn machine(m: Aggregate) -> Option<rvm.Machine> { .Some(.Aggregate(m)) }
+    fn selectors_at_row(m: Aggregate, row: u64) -> [field.Ef; 24] { marked_at_row(m.layout, [m.restart], row) }
+    fn selectors_at_point(m: Aggregate, point: [field.Ef]) -> [field.Ef; 24] {
+        let a = rvm.Native {}
+        marked_at_point(mut a, m.layout, [m.restart], point)
+    }
+    fn selector_cells(m: Aggregate, mut c: rvm.Circuit, point: [rvm.Var]) -> [rvm.Var; 24] {
+        marked_at_point(mut c, m.layout, [m.restart], point)
+    }
+    fn public_sum(m: Aggregate, public: [field.Ef; 9], beta: [field.Ef; 8], gamma: field.Ef) -> Option<field.Ef> {
+        m.layout.public_sum(public, beta, gamma)
+    }
+    fn public_cell(m: Aggregate, mut c: rvm.Circuit, public: [rvm.Var; 9], beta: [rvm.Var; 8], gamma: rvm.Var) -> Option<rvm.Var> {
+        m.layout.public_cell(mut c, public, beta, gamma)
+    }
+    fn terms(m: Aggregate, row: rvm.Row<field.Ef>, s: [field.Ef; 24], r: rvm.Relation<field.Ef>) -> rvm.Terms<field.Ef> {
+        m.layout.terms(row, s, r)
+    }
+    fn constraints(
+        m: Aggregate, row: rvm.Row<field.Ef>, s: [field.Ef; 24], r: rvm.Relation<field.Ef>, batch: Option<rvm.Batch<field.Ef>>,
+    ) -> field.Ef {
+        let a = rvm.Native {}
+        rvm.generic_constraints(mut a, row, s, r, m.layout, batch, { mut a => hash_end(mut a, m.layout, [m.restart], s) })
+    }
+    fn constraint_cell(
+        m: Aggregate, mut c: rvm.Circuit, row: rvm.Row<rvm.Var>, s: [rvm.Var; 24], r: rvm.Relation<rvm.Var>,
+        batch: Option<rvm.Batch<rvm.Var>>,
+    ) -> rvm.Var {
+        rvm.generic_constraints(mut c, row, s, r, m.layout, batch, { mut c => hash_end(mut c, m.layout, [m.restart], s) })
+    }
+}
+
+/// The generic machine with four transcripts, as [[Aggregate]] has two.
+///
+/// Each of the three blocks `restarts` starts from the capacity of an empty transcript.
+///
+/// **What binds the restarts.** `Key.program` is the digest of the wiring and the constants. It covers neither the block sizes
+/// nor the restarts, so two machines that differ only there share it. `Air.id` writes all three positions into
+/// `Key.description`, which starts every transcript of the relation. The machine above verifies one description, which is a
+/// constant of its program. [[Aggregate4.SHRINK_PROGRAM]] therefore fixes the restarts, and with it every chain key of
+/// [[Aggregate4.programs]].
+@derive(Copy, Eq, Show)
+pub struct Aggregate4 {
+    /// Block sizes of the machine.
+    pub layout: rvm.Layout
+    /// First transcript block of the second, third and fourth child.
+    pub restarts: [u64; 3]
+}
+
+/// The key that every aggregate of four is proved for. Its program alone does not fix the restarts, see [[Aggregate4]].
+pub const Aggregate4.KEY: rvm.Key<Aggregate4> = rvm.Key {
+    policy: rvm.Policy.AGG_BRIDGE_N22,
+    layout: Aggregate4 {
+        layout: rvm.Layout {
+            row_log: 16, hash: 2000, transcript: 805, chain: 5748, base_folds: 120, ext_folds: 186, digits: 583, equality: 532,
+            dots: 2024, sboxes: 150, gates: 2031, constants: 17, memory: 1566,
+        },
+        restarts: [201, 402, 603],
+    },
+    program: digest(15_487_515_212_971_660_853, 2_464_399_915_912_279_333, 521_721_296_332_752_488, 3_137_201_323_818_375_742),
+}
+
+/// Program digest of the machine that shrinks an aggregate of four. It binds the description of [[Aggregate4.KEY]] and so the
+/// restarts.
+pub const Aggregate4.SHRINK_PROGRAM: transcript.poseidon2.Digest =
+    digest(12_396_406_223_625_344_405, 5_663_404_897_097_484_934, 14_934_761_588_848_653_544, 14_579_839_267_671_649_013)
+
+/// Programs of the chain to register for `ZkVmId.Aggregate`. The inner key is [[AGGREGATE_VKEY_V1]], as for
+/// [[Aggregate.programs]].
+pub fn Aggregate4.programs() -> [transcript.poseidon2.Digest; 2] { [Aggregate4.KEY.program, Aggregate4.SHRINK_PROGRAM] }
+
+/// Statement that an aggregate of these leaves proves. Propagates [[aggregate_public_hash]].
+pub fn Aggregate4.statement(leaves: [AggregateLeaf; 4]) -> statement.PublicInputs fails { rvm.RvmError } { batch(leaves)? }
+
+/// Statement that the L1 verifier accepts for an aggregate of these leaves. Propagates [[aggregate_public_hash]].
+pub fn Aggregate4.l1_statement(leaves: [AggregateLeaf; 4]) -> statement.PublicInputs fails { rvm.RvmError } {
+    l1_batch(Aggregate4.programs(), leaves)?
+}
+
+/// Whether four first proofs of this relation leave the aggregate 129 bits.
+///
+/// Four children share the error budget that two have in [[Aggregate]], so more first proofs need `late.MoreWork`. With the
+/// work of a single chain only leanVM, leanPCS at rate 1/16 and `ZisK` fit. SP1, leanPCS at rate 1/4 and gkr-keccak do not.
+/// `soundcalc_wrapper/aggregate.py` has the bound of each. For leanPCS it covers the wrapper alone. Its client error is too
+/// large for a batch of four.
+///
+/// The aggregate does not check this and neither does the last program of a leaf chain, which is the same for both amounts of
+/// work. Only the key and the programs below it differ. Compute the programs of an accepted leaf from its client key with
+/// [[leaf_programs4]], which applies this rule.
+pub fn Aggregate4.admits<M: rvm.late.Air>(air: M) -> bool {
+    let (id, schedule) = (air.zkvm_id(), air.schedule())
+    if schedule == whir.DUAL_N25_WORK18 { return id == .LeanVm }
+    if schedule == whir.DUAL_N26_WORK22 { return id == .LeanVm || id == .Sp1 }
+    if schedule == whir.DUAL_N25 {
+        let pcs = rvm.leanpcs.LeanPcsMembership { rate: .Rate16 }
+        return id == .LeanVm && (air.shape() == rvm.leanvm.LeanVm {}.shape() || air.shape() == pcs.shape())
+    }
+    schedule == whir.DUAL_N22 && id == .Zisk
+}
+
+impl rvm.Air for Aggregate4 {
+    fn row_log(m: Aggregate4) -> u64 { m.layout.row_log }
+    fn is_valid(m: Aggregate4) -> bool { placed(m.layout, m.restarts) }
+    fn id(m: Aggregate4) -> Vec<u8> { identity(m.layout, m.restarts) }
+    fn tag(m: Aggregate4) -> str { "starkryoshka/rvm/aggregate-4/v1" }
+    fn machine(m: Aggregate4) -> Option<rvm.Machine> { .Some(.Aggregate4(m)) }
+    fn selectors_at_row(m: Aggregate4, row: u64) -> [field.Ef; 24] { marked_at_row(m.layout, m.restarts, row) }
+    fn selectors_at_point(m: Aggregate4, point: [field.Ef]) -> [field.Ef; 24] {
+        let a = rvm.Native {}
+        marked_at_point(mut a, m.layout, m.restarts, point)
+    }
+    fn selector_cells(m: Aggregate4, mut c: rvm.Circuit, point: [rvm.Var]) -> [rvm.Var; 24] {
+        marked_at_point(mut c, m.layout, m.restarts, point)
+    }
+    fn public_sum(m: Aggregate4, public: [field.Ef; 9], beta: [field.Ef; 8], gamma: field.Ef) -> Option<field.Ef> {
+        m.layout.public_sum(public, beta, gamma)
+    }
+    fn public_cell(
+        m: Aggregate4, mut c: rvm.Circuit, public: [rvm.Var; 9], beta: [rvm.Var; 8], gamma: rvm.Var,
+    ) -> Option<rvm.Var> { m.layout.public_cell(mut c, public, beta, gamma) }
+    fn terms(m: Aggregate4, row: rvm.Row<field.Ef>, s: [field.Ef; 24], r: rvm.Relation<field.Ef>) -> rvm.Terms<field.Ef> {
+        m.layout.terms(row, s, r)
+    }
+    fn constraints(
+        m: Aggregate4, row: rvm.Row<field.Ef>, s: [field.Ef; 24], r: rvm.Relation<field.Ef>, batch: Option<rvm.Batch<field.Ef>>,
+    ) -> field.Ef {
+        let a = rvm.Native {}
+        rvm.generic_constraints(mut a, row, s, r, m.layout, batch, { mut a => hash_end(mut a, m.layout, m.restarts, s) })
+    }
+    fn constraint_cell(
+        m: Aggregate4, mut c: rvm.Circuit, row: rvm.Row<rvm.Var>, s: [rvm.Var; 24], r: rvm.Relation<rvm.Var>,
+        batch: Option<rvm.Batch<rvm.Var>>,
+    ) -> rvm.Var {
+        rvm.generic_constraints(mut c, row, s, r, m.layout, batch, { mut c => hash_end(mut c, m.layout, m.restarts, s) })
+    }
+}
+
+/// One proved statement of a batch, as a consumer knows it.
+@derive(Copy, Eq, Show)
+pub struct AggregateLeaf {
+    /// The zkVM.
+    pub zkvm_id: statement.ZkVmId
+    /// Chain key of all programs of the child, including the normalized one: what `registry.chain_vkey` returns.
+    ///
+    /// Accept only keys of chains whose bridge, or generic adapter, is proved under `Policy.AGG_BRIDGE_N22`. The aggregate does
+    /// not check this. A proof under `Policy.BRIDGE_N22` can also be shrunk to a valid child, whose key is the one registered
+    /// for its single chain. Keep a separate list of leaf keys and do not take them from the single-chain registry.
+    ///
+    /// For an [[Aggregate]] of two this rule is enough. A leaf of an [[Aggregate4]] also needs a first proof with the work that
+    /// [[Aggregate4.admits]] requires. Its bridge does not show that work, so keep another list for batches of four, with keys
+    /// from [[leaf_programs4]].
+    pub chain_vkey: [u8; 32]
+    /// Hash of the public values.
+    pub public_values_hash: [u8; 32]
+}
+
+/// Leaf of a child with this program digest and statement.
+pub fn AggregateLeaf.new(program: transcript.poseidon2.Digest, public: statement.PublicInputs) -> AggregateLeaf {
+    AggregateLeaf {
+        zkvm_id: public.zkvm_id, chain_vkey: rvm.registry.step(program, public.program_vkey),
+        public_values_hash: public.public_values_hash,
+    }
+}
+
+/// Nine base lanes in three cells.
+fn AggregateLeaf.cells(l: AggregateLeaf) -> [field.Ef; 3] {
+    let (v, h) = (rvm.words_of(l.chain_vkey).lanes, rvm.words_of(l.public_values_hash).lanes)
+    let zkvm = field.Fp.from_u64(l.zkvm_id.to_u8().to_u64())
+    [field.Ef.new(v[0], v[1], v[2]), field.Ef.new(v[3], zkvm, h[0]), field.Ef.new(h[1], h[2], h[3])]
+}
+
+/// Commitment to an ordered batch. From `A = 0`, each pair of leaves gives
+///
+/// ```text
+/// A' = C(p(A0, A1, A2), p(A3, AGG_LEAF_V1, K), L[2j], L[2j + 1])
+/// ```
+///
+/// where `K` is the length of the batch, `p(a, b, c) = a + b u + c u^2`, a leaf is
+/// `L = [p(V0, V1, V2), p(V3, zkvm, h0), p(h1, h2, h3)]` and `C` is the digest of eight cells as a Merkle leaf. Keys and hashes
+/// are read by their `words_of`, so byte strings that are equal modulo `p` commit alike.
+///
+/// [[Aggregate]] proves batches of two and [[Aggregate4]] batches of four. The other lengths are defined so that a different
+/// count never has the same preimage.
+///
+/// Rejects an empty batch, an odd length and a leaf that is an aggregate.
+pub fn aggregate_public_hash(leaves: [AggregateLeaf]) -> [u8; 32] fails { rvm.RvmError } {
+    for l in leaves { if l.zkvm_id == .Aggregate { fail .Statement } }
+    commitment(leaves)?
+}
+
+/// [[aggregate_public_hash]] of leaves with any zkVM.
+fn commitment(leaves: [AggregateLeaf]) -> [u8; 32] fails { rvm.RvmError } {
+    let n = leaves.len()
+    if n == 0 || n % 2 != 0 { fail .Statement }
+    let state = transcript.poseidon2.Digest.ZERO
+    for j in 0..n / 2 {
+        let (a, l, r) = (state.lanes, leaves[2 * j].cells(), leaves[2 * j + 1].cells())
+        state = rvm.leaf_digest([
+            field.Ef.new(a[0], a[1], a[2]), field.Ef.new(a[3], AGG_LEAF_V1, field.Fp.from_u64(n)), l[0], l[1], l[2], r[0], r[1], r[2],
+        ])
+    }
+    state.encode()
+}
+
+/// Statement that an aggregate of these leaves proves.
+fn batch(leaves: [AggregateLeaf]) -> statement.PublicInputs fails { rvm.RvmError } {
+    statement.PublicInputs {
+        zkvm_id: .Aggregate, program_vkey: AGGREGATE_VKEY_V1, public_values_hash: aggregate_public_hash(leaves)?,
+    }
+}
+
+/// Statement that the L1 verifier accepts for an aggregate of these leaves.
+fn l1_batch(
+    programs: [transcript.poseidon2.Digest], leaves: [AggregateLeaf],
+) -> statement.PublicInputs fails { rvm.RvmError } {
+    let public = batch(leaves)?
+    public.program_vkey = rvm.registry.chain_vkey(programs, public.program_vkey)
+    public
+}

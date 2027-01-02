@@ -1,0 +1,854 @@
+/// The aggregate relation, its commitment and cheating provers.
+namespace rvm.aggregate
+
+fn word(first: u64) -> [u8; 32] { digest(first, first + 1, first + 2, first + 3).encode() }
+
+/// Statement with arbitrary words.
+fn public_of(zkvm_id: statement.ZkVmId, seed: u64) -> statement.PublicInputs {
+    statement.PublicInputs { zkvm_id, program_vkey: word(1_000_003 * seed), public_values_hash: word(77_777_777_777 * seed) }
+}
+
+/// The statement of a batch, whatever its zkVMs are.
+fn claim_of(leaves: [AggregateLeaf]) -> statement.PublicInputs fails { rvm.RvmError } {
+    statement.PublicInputs { zkvm_id: .Aggregate, program_vkey: AGGREGATE_VKEY_V1, public_values_hash: commitment(leaves)? }
+}
+
+/// Policy of the sample children.
+const TINY: rvm.Policy = rvm.Policy.insecure_test_only(8)
+/// Policy of an aggregate of two of them.
+const PAIR: rvm.Policy = rvm.Policy.insecure_test_only(13)
+
+struct Proved { key: rvm.Key<rvm.Layout>, public: statement.PublicInputs, bytes: Vec<u8> }
+
+/// Children with different constants have different programs of one shape.
+fn prove_child(constant: u64, public: statement.PublicInputs) -> Proved needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError } {
+    let c = rvm.Circuit.new(rvm.public_words(public))
+    let head = c.absorb([rvm.ext(constant), rvm.ext(2), rvm.ext(3)])
+    let (drawn, k) = (c.draw(), c.base(field.Fp.from_u64(constant)))
+    let v = c.fma(head, drawn, k)
+    c.reciprocal(v)
+    let .Some(f) = c.finish(8) else { fail .Statement }
+    let key = rvm.Key { policy: TINY, layout: f.layout, program: f.program_digest() }
+    let bytes = rvm.prove(key, public, f.trace())?
+    rvm.verify(key, public, bytes)?
+    Proved { key, public: public.clone(), bytes }
+}
+
+fn pair() -> Vec<Proved> needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError } {
+    let (a, b) = (prove_child(5, public_of(.Zisk, 1))?, prove_child(6, public_of(.Sp1, 2))?)
+    assert a.key.layout == b.key.layout
+    assert a.key.program != b.key.program
+    [a, b]
+}
+
+fn child(p: Proved) -> Child {
+    Child { program: p.key.program, public: p.public.clone(), proof: rvm.recursion.ProofReader.new(p.bytes) }
+}
+
+fn machine(layout: rvm.Layout, claim: statement.PublicInputs, children: [Child]) -> Machine<Aggregate> fails { rvm.RvmError } {
+    Machine.two(PAIR, circuit(TINY, layout, claim, children)?)?
+}
+
+/// Used rows, digit rows, gate rows and memory rows of the shrink program for `key`, before its padding to
+/// `Layout.SHRINK_N20`.
+fn footprint<M: rvm.Air>(key: rvm.Key<M>) -> [u64; 4] needs { std.test.Asserts } fails { rvm.RvmError } {
+    let blank = rvm.recursion.ProofReader.blank()
+    let (_, c) = rvm.recursion.shrink(key, public_of(.Aggregate, 1), mut blank)?
+    let .Some(f) = c.finish(14) else { fail .Statement }
+    let (used, room) = (f.layout.sizes(), rvm.Layout.SHRINK_N20.sizes())
+    for i in 0..13u64 { assert used[i] <= room[i] }
+    [f.layout.used_rows(), f.layout.digits, f.layout.gates, f.layout.memory]
+}
+
+fn all_differ(d: [transcript.poseidon2.Digest]) -> bool {
+    let differ = true
+    for i in 0..d.len() { for j in 0..i { differ = differ && d[i] != d[j] } }
+    differ
+}
+
+@timeout(ms: 300_000)
+test "the aggregate machine is fixed" {
+    assert key()? == Aggregate.KEY
+    let air = Aggregate.KEY.layout
+    let l = air.layout
+    assert air.is_valid()
+    assert (l.used_rows(), rvm.PORTS * l.memory) == (16_630, 12_672)
+    assert l.used_rows() <= 1 << 16 && rvm.PORTS * l.memory <= rvm.MAX_CELLS
+    // `soundcalc/tests/test_aggregate.py` reads these numbers.
+    assert l.transcript == 2 * air.restart + 1
+
+    // The unchanged machines above it.
+    let shrunk = rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, Aggregate.KEY)?
+    assert shrunk.layout == rvm.Layout.SHRINK_N20
+    assert shrunk.program == Aggregate.SHRINK_PROGRAM
+    assert rvm.recursion.shrink_key(rvm.Policy.CORE_SHRINK_N19, shrunk)? == rvm.CORE_SHRINK
+    // Of 16,384 rows, 160 digit rows, 961 gate rows and 1,160 memory rows.
+    assert footprint(Aggregate.KEY)? == [13_820, 158, 906, 600]
+
+    // Neither key accepts the schedule of the other.
+    let (weak, moved, single) = (Aggregate.KEY, Aggregate.KEY, Child.key(transcript.poseidon2.Digest.ZERO))
+    weak.policy = rvm.Policy.BRIDGE_N22
+    moved.layout.restart += 1
+    let generic = rvm.Key { policy: rvm.Policy.AGG_BRIDGE_N22, layout: l, program: Aggregate.KEY.program }
+    let other = single
+    other.policy = rvm.Policy.SHRINK_N20
+    assert all_differ([
+        Aggregate.KEY.description()?, weak.description()?, generic.description()?, moved.description()?, single.description()?,
+        other.description()?,
+    ])
+    for restart in [0u64, l.transcript, 0xffff_ffff_ffff_ffff] { assert !Aggregate { restart, ..air }.is_valid() }
+}
+
+/// Degree of a polynomial from its values at `0, 1, ...`.
+fn degree(values: Vec<field.Ef>) -> u64 needs { std.test.Asserts } {
+    let (v, order, last) = (values.clone(), 0u64, 0u64)
+    while v.len() != 0 {
+        if std.slice.any(v, { x => x != field.Ef.ZERO }) { last = order }
+        let n = v.len() - 1
+        for i in 0..n { v[i] = v[i + 1].sub(v[i]) }
+        v.truncate(n)
+        order += 1
+    }
+    // Too few values otherwise.
+    assert last + 1 < order
+    last
+}
+
+/// A row of both tables and then its selectors.
+fn random_cells(seed: u64) -> Vec<field.Ef> {
+    let out = Vec.with_capacity<field.Ef>(150)
+    for (start, count) in [(0u64, 64u64), (100, 20), (200, 3), (220, 36), (300, 3), (400, 24)] {
+        for i in start..start + count { out.push(rvm.ext(seed * (i + 3) * (i + 7) + i)) }
+    }
+    out
+}
+
+fn row_of(v: [field.Ef]) -> rvm.Row<field.Ef> from { v } {
+    rvm.Row { main: v[..64], next: v[64..84], sum: v[84..87], pairs: v[87..123], sum_next: v[123..126] }
+}
+
+fn selectors_of(v: [field.Ef]) -> [field.Ef; 24] {
+    let s: [field.Ef; 24] = [field.Ef.ZERO; 24]
+    for i in 0..24u64 { s[i] = v[126 + i] }
+    s
+}
+
+fn relation_of<M: rvm.Air>(key: rvm.Key<M>, beta: field.Ef, alpha: field.Ef) -> rvm.Relation<field.Ef> fails { rvm.RvmError } {
+    let public: [field.Ef; 9] = [field.Ef.ZERO; 9]
+    for i in 0..9u64 { public[i] = rvm.ext(50 + i) }
+    let .Some(r) = rvm.bind(key.layout, rvm.lift(key.program), public, [beta, rvm.ext(2000)], alpha) else { fail .Relation }
+    r
+}
+
+/// The numbers that `soundcalc_wrapper/aggregate.py` charges, measured on the constraint polynomial at random points.
+fn check_relation_size<M: rvm.Air + std.Copy>(key: rvm.Key<M>) needs { std.test.Asserts } fails { rvm.RvmError } {
+    let (air, first, second) = (key.layout, random_cells(11), random_cells(23))
+    // Every power of alpha batches one constraint.
+    let values: Vec<field.Ef> = []
+    for i in 0..100u64 {
+        let r = relation_of(key, rvm.ext(1), field.Ef.from_u64(i))?
+        values.push(air.constraints(row_of(first), selectors_of(first), r, .None))
+    }
+    assert degree(values) + 1 == rvm.CONSTRAINTS
+    assert (rvm.CONSTRAINTS, rvm.CHIP_CONSTRAINTS) == (82, 68)
+    // Along a line through two rows, with their selectors.
+    let (r, values): (rvm.Relation<field.Ef>, Vec<field.Ef>) = (relation_of(key, rvm.ext(1), rvm.ext(9))?, [])
+    for i in 0..14u64 {
+        let mix: Vec<field.Ef> = []
+        for c in 0..first.len() { mix.push(first[c].add(field.Ef.from_u64(i).mul(second[c].sub(first[c])))) }
+        values.push(air.constraints(row_of(mix), selectors_of(mix), r, .None))
+    }
+    assert degree(values) == rvm.DEGREE
+    assert rvm.DEGREE == 8
+    // Every row has this many lookup terms, of this degree in beta.
+    let (row, s) = (row_of(first), selectors_of(first))
+    for n in air.terms(row, s, relation_of(key, rvm.ext(1), rvm.ext(9))?).num { assert n != field.Ef.ZERO }
+    assert rvm.TERMS == 24
+    let (terms, most): (Vec<rvm.Terms<field.Ef>>, u64) = ([], 0)
+    for i in 0..12u64 { terms.push(air.terms(row, s, relation_of(key, field.Ef.from_u64(i), rvm.ext(9))?)) }
+    for k in 0..rvm.TERMS {
+        let values: Vec<field.Ef> = []
+        for t in terms { values.push(t.den[k]) }
+        most = std.num.max(most, degree(values))
+    }
+    assert most == 7
+}
+
+test "the relation of two children has the size that is charged" { check_relation_size(Aggregate.KEY)? }
+
+// The whole relation: different programs, keys, zkVMs and outputs.
+@timeout(ms: 300_000)
+test "different children end to end" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let proofs = pair()?
+        let (layout, kids) = (proofs[0].key.layout, [child(proofs[0]), child(proofs[1])])
+        let leaves = leaves_of(kids)
+        let claim = Aggregate.statement([leaves[0], leaves[1]])?
+        let honest = machine(layout, claim, kids)?
+        let (key, trace) = (honest.key(PAIR), honest.trace())
+        assert rvm.failing_rows(trace, claim)?.is_empty()
+        // The program depends on neither proofs nor statements.
+        assert machine(layout, claim, [Child.blank(), Child.blank()])?.key(PAIR) == key
+        assert rvm.selectors_agree(key.layout)
+
+        let bytes = rvm.prove(key, claim, trace)?
+        rvm.verify(key, claim, bytes)?
+        let moved = key
+        moved.layout.restart += 1
+        assert rvm.refused(moved, claim, bytes)
+        let swapped = Aggregate.statement([leaves[1], leaves[0]])?
+        assert (try rvm.prove(key, swapped, trace)) is .Err(.Relation)
+        let forged = rvm.run(key, swapped, trace, false)?
+        assert (try rvm.verify(key, swapped, forged)) is .Err(.Relation)
+
+        // The recursion program verifies the relation, restart included. So does the one with every check, which the policy of
+        // a real aggregate selects.
+        let (outer, small, programs) = (
+            rvm.recursion.outer_statement(key, claim), rvm.Policy.insecure_test_only(12), Vec.with_capacity<transcript.poseidon2.Digest>(2),
+        )
+        for checks in [rvm.recursion.Checks.Legacy, rvm.recursion.Checks.Powers] {
+            let reader = rvm.recursion.ProofReader.new(bytes)
+            let (public, c) = rvm.recursion.shrink_with(checks, key, claim, mut reader)?
+            assert public == outer
+            let shrunk = rvm.recursion.complete(small, c)?
+            assert rvm.failing_rows(shrunk.trace(), outer)?.is_empty()
+            programs.push(shrunk.program_digest())
+        }
+        assert all_differ(programs)
+        let reader = rvm.recursion.ProofReader.new(bytes)
+        let (_, c) = rvm.recursion.shrink(moved, claim, mut reader)?
+        let wrong = rvm.failing_rows(rvm.recursion.complete(small, c)?.trace(), rvm.recursion.outer_statement(moved, claim))?
+        assert !wrong.is_empty()
+    }
+}
+
+/// A leaf with one changed part.
+fn changed_leaf(l: AggregateLeaf, edit: u64) -> AggregateLeaf {
+    let out = l
+    match edit {
+        0 => { out.zkvm_id = if l.zkvm_id == .Airbender { .Aggregate } else { .Airbender } }
+        1 => { out.chain_vkey[31] ^= 1 }
+        2 => { out.chain_vkey[7] ^= 1 }
+        3 => { out.public_values_hash[31] ^= 1 }
+        _ => { out.public_values_hash[7] ^= 1 }
+    }
+    out
+}
+
+/// Only the comparison with the public words fails.
+fn fails_in_comparison(l: rvm.Layout, rows: [u64]) -> bool {
+    !rows.is_empty() && std.slice.all(rows, { r => r >= l.dots_start() && r < l.memory_start() })
+}
+
+// Only the honest claim about two valid children satisfies the relation.
+@timeout(ms: 300_000)
+test "every other claim is rejected" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let proofs = pair()?
+        let (layout, kids) = (proofs[0].key.layout, [child(proofs[0]), child(proofs[1])])
+        let own = leaves_of(kids)
+        let (a, b) = (own[0], own[1])
+        // The order, duplicates and four leaves.
+        let claims = [claim_of([b, a])?, claim_of([a, a])?, claim_of([b, b])?, claim_of([a, b, a, b])?].to_vec()
+        for i in 0..2u64 {
+            for edit in 0..5u64 {
+                let leaves = [a, b]
+                leaves[i] = changed_leaf(leaves[i], edit)
+                claims.push(claim_of(leaves)?)
+            }
+            // The key of a child without its last program.
+            let leaves = [a, b]
+            leaves[i].chain_vkey = kids[i].public.program_vkey
+            claims.push(claim_of(leaves)?)
+        }
+        let (other_id, other_key) = (claim_of(own)?, claim_of(own)?)
+        other_id.zkvm_id = .LeanVm
+        other_key.program_vkey[31] ^= 1
+        claims.push(other_id)
+        claims.push(other_key)
+        assert claims.len() == 18
+        for claim in claims {
+            let trace = machine(layout, claim, kids)?.trace()
+            assert fails_in_comparison(trace.layout.layout, rvm.failing_rows(trace, claim)?)
+        }
+    }
+}
+
+/// A child with one changed part of its statement or program.
+fn changed_child(mut c: Child, edit: u64) {
+    match edit {
+        0 => { c.public.zkvm_id = if c.public.zkvm_id == .LeanVm { .Zisk } else { .LeanVm } }
+        1 => { c.public.program_vkey[31] ^= 1 }
+        2 => { c.public.public_values_hash[31] ^= 1 }
+        _ => { c.program.lanes[3] = c.program.lanes[3].add(field.Fp.ONE) }
+    }
+}
+
+/// Whether the children fail under the claim that matches them, so that only their proofs can.
+fn children_fail(layout: rvm.Layout, kids: [Child]) -> bool needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let claim = claim_of(leaves_of(kids))?
+    !rvm.failing_rows(machine(layout, claim, kids)?.trace(), claim)?.is_empty()
+}
+
+// A child is verified under the statement and program that enter its leaf.
+@timeout(ms: 300_000)
+test "tampered children are rejected" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let proofs = pair()?
+        let layout = proofs[0].key.layout
+        assert !children_fail(layout, [child(proofs[0]), child(proofs[1])])?
+        for i in 0..2u64 {
+            for edit in 0..4u64 {
+                let kids = [child(proofs[0]), child(proofs[1])]
+                changed_child(mut kids[i], edit)
+                assert children_fail(layout, kids)?
+            }
+            let bytes = proofs[i].bytes.clone()
+            let last = bytes.len() - 1
+            bytes[last] ^= 1
+            let kids = [child(proofs[0]), child(proofs[1])]
+            kids[i].proof = rvm.recursion.ProofReader.new(bytes)
+            assert children_fail(layout, kids)?
+        }
+        let kids = [child(proofs[0]), child(proofs[1])]
+        kids[0].proof = rvm.recursion.ProofReader.new(proofs[1].bytes)
+        kids[1].proof = rvm.recursion.ProofReader.new(proofs[0].bytes)
+        assert children_fail(layout, kids)?
+    }
+}
+
+// The same statement twice is a valid batch, with a commitment of its own.
+@timeout(ms: 300_000)
+test "duplicates are visible" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let proofs = pair()?
+        let (layout, twice) = (proofs[0].key.layout, [child(proofs[0]), child(proofs[0])])
+        let claim = claim_of(leaves_of(twice))?
+        assert rvm.failing_rows(machine(layout, claim, twice)?.trace(), claim)?.is_empty()
+        assert claim != claim_of(leaves_of([child(proofs[0]), child(proofs[1])]))?
+    }
+}
+
+@timeout(ms: 300_000)
+test "an aggregate is not a child" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        for i in 0..2u64 {
+            let kids = [Child.blank(), Child.blank()]
+            kids[i].public.zkvm_id = .Aggregate
+            assert (try aggregate(kids)) is .Err(.Statement)
+        }
+        // The circuit refuses it as well.
+        let (a, b) = (prove_child(5, public_of(.Aggregate, 1))?, prove_child(6, public_of(.Sp1, 2))?)
+        let kids = [child(a), child(b)]
+        let claim = claim_of(leaves_of(kids))?
+        let trace = machine(a.key.layout, claim, kids)?.trace()
+        let (l, rows) = (trace.layout.layout, rvm.failing_rows(trace, claim)?)
+        assert rows.len() == 1 && rows[0] >= l.gates_start() && rows[0] < l.memory_start()
+    }
+}
+
+// No native helper commits to an aggregate, at any position.
+test "aggregate leaves are rejected" {
+    let two = digest(2, 2, 2, 2)
+    let (plain, nested) = (AggregateLeaf.new(two, public_of(.LeanVm, 1)), AggregateLeaf.new(two, public_of(.Aggregate, 1)))
+    for leaves in [[nested, plain], [plain, nested], [nested, nested]] {
+        assert (try aggregate_public_hash(leaves)) is .Err(.Statement)
+        assert (try Aggregate.statement(leaves)) is .Err(.Statement)
+        assert (try Aggregate.l1_statement(leaves)) is .Err(.Statement)
+    }
+    assert (try aggregate_public_hash([plain, plain, plain, nested])) is .Err(.Statement)
+    assert (try aggregate_public_hash([plain, plain, plain, plain])) is .Ok(_)
+}
+
+// A batch has an even number of leaves, for the commitment and for the circuit.
+test "batches are not empty and have no odd leaf" {
+    let (leaf, claim) = (AggregateLeaf.new(digest(2, 2, 2, 2), public_of(.LeanVm, 1)), public_of(.Aggregate, 1))
+    for n in [0u64, 1, 3] {
+        let (leaves, children): (Vec<AggregateLeaf>, Vec<Child>) = ([], [])
+        for _ in 0..n {
+            leaves.push(leaf)
+            children.push(Child.blank())
+        }
+        assert (try aggregate_public_hash(leaves)) is .Err(.Statement)
+        assert (try circuit(rvm.Policy.AGG_SHRINK_N20, rvm.Layout.SHRINK_N20, claim, children)) is .Err(.Statement)
+    }
+    // A machine that outgrows its policy.
+    let large = circuit(rvm.Policy.AGG_SHRINK_N20, rvm.Layout.SHRINK_N20, claim, [Child.blank(), Child.blank()])?
+    assert (try Machine.two(PAIR, large)) is .Err(.Statement)
+}
+
+// The program of a child depends on the schedule of its bridge and not on its own. With the weaker bridge it is the program of
+// the single chain, so only the leaf key tells a consumer which bridge was used.
+@timeout(ms: 300_000)
+test "the leaf key binds the bridge schedule" {
+    let programs: Vec<transcript.poseidon2.Digest> = []
+    for shrink in [rvm.Policy.AGG_SHRINK_N20, rvm.Policy.SHRINK_N20] {
+        for policy in [rvm.Policy.BRIDGE_N22, rvm.Policy.AGG_BRIDGE_N22] {
+            let bridge = rvm.Key { policy, layout: Aggregate.KEY.layout.layout, program: digest(2, 2, 2, 2) }
+            programs.push(rvm.recursion.shrink_key(shrink, bridge)?.program)
+        }
+    }
+    assert programs[0] != programs[1]
+    // The program does not depend on the work of the proof that it makes.
+    assert programs[0] == programs[2] && programs[1] == programs[3]
+}
+
+/// A client key with arbitrary parts.
+fn made_up_key(seed: u64) -> rvm.late.Key {
+    let d: [transcript.poseidon2.Digest; 2] = [transcript.poseidon2.Digest.ZERO; 2]
+    for j in 0..2u64 {
+        for k in 0..4u64 {
+            d[j].lanes[k] = field.Fp.from_u64((4 * (seed + j) + k + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) % field.MODULUS)
+        }
+    }
+    rvm.late.Key {
+        iv: [seed.to_u8(); 32], bytecode: d[0], fixed: rvm.late.Commitment { root: d[1], first: field.Fp.from_u64(seed) },
+    }
+}
+
+/// The bridge of a made-up client and its shrink program.
+fn compiled_leaf<A: rvm.late.Air>(
+    air: A, key: rvm.late.Key, policy: rvm.Policy,
+) -> (rvm.Key<rvm.Layout>, transcript.poseidon2.Digest) fails { rvm.RvmError } {
+    let public = statement.PublicInputs { zkvm_id: air.zkvm_id(), program_vkey: key.vk(air)?, public_values_hash: [0; 32] }
+    let (_, c) = rvm.recursion.late.bridge(air, key, public, .None)?
+    let f = rvm.recursion.complete(policy, c)?
+    let bridge = rvm.Key { policy, layout: f.layout, program: f.program_digest() }
+    (bridge, rvm.recursion.shrink_key(rvm.Policy.AGG_SHRINK_N20, bridge)?.program)
+}
+
+/// Whether the first proof is an N26 one, with its leaf programs checked.
+fn is_large<A: rvm.late.Air>(air: A) -> bool needs { std.test.Asserts } fails { rvm.RvmError } {
+    assert air.zkvm_id() == .LeanVm
+    let large = air.schedule() == whir.DUAL_N26
+    assert large || air.schedule() == whir.DUAL_N25
+    let (expected, used) = if large {
+        (AGG_SHRINK_N26_PROGRAM, [13_832u64, 158, 899, 600])
+    } else {
+        (AGG_SHRINK_PROGRAM, [13_814u64, 158, 897, 599])
+    }
+    for seed in [0u64, 2] {
+        let (bridge, last) = compiled_leaf(air, made_up_key(seed), rvm.Policy.AGG_BRIDGE_N22)?
+        assert last == expected
+        assert footprint(bridge)? == used
+        let (_, weak) = compiled_leaf(air, made_up_key(seed), rvm.Policy.BRIDGE_N22)?
+        assert weak != AGG_SHRINK_PROGRAM && weak != AGG_SHRINK_N26_PROGRAM
+    }
+    large
+}
+
+// Each first proof of VM ID 3 gives one of two bridge layouts, by its size. Its leaf chain ends in the pinned program of that
+// size, and its single chain in neither. The key of the client does not matter.
+@timeout(ms: 600_000)
+test "the leaf shrink programs cover both sizes of first proofs" {
+    assert !is_large(rvm.leanvm.LeanVm {})?
+    for rate in [rvm.leanpcs.RateProfile.Rate16, rvm.leanpcs.RateProfile.Rate4] {
+        assert is_large(rvm.leanpcs.LeanPcsMembership { rate })? == (rate == .Rate4)
+        for size in rvm.gkr_keccak.BlueprintSchedule.ALL {
+            assert is_large(rvm.gkr_keccak.GkrKeccakMembership { rate, size })? == (size == .N26)
+        }
+    }
+}
+
+fn shown(bytes: [u8; 32]) -> str { "0x${std.enc.hex_32(bytes)}" }
+
+// `AggregatePublic.sol` holds the same programs. The batch of an N26 and an N25 leaf is the one of `testN26Leaf` in
+// `Aggregate.t.sol`.
+test "the leaf shrink programs match Solidity" {
+    provide { std.sys.Host } {
+        let source = std.bytes.to_str(std.sys.Fs.read("../contracts/contracts/src/AggregatePublic.sol")?)?
+        let words = std.text.join(std.text.split_whitespace(source), " ")
+        for (name, program) in [("AGG_SHRINK_PROGRAM", AGG_SHRINK_PROGRAM), ("AGG_SHRINK_N26_PROGRAM", AGG_SHRINK_N26_PROGRAM)] {
+            assert std.text.contains(words, "constant $name = ${shown(program.encode())};")
+        }
+        let (first, second): ([u8; 32], [u8; 32]) = ([0x11; 32], [0x22; 32])
+        let (Option.Some(p), Option.Some(q)) = (transcript.poseidon2.Digest.decode(first), transcript.poseidon2.Digest.decode(second)) else {
+            fail rvm.RvmError.Encoding
+        }
+        let leaves: Vec<AggregateLeaf> = []
+        for (last, hash) in [(AGG_SHRINK_N26_PROGRAM, 0x44u8), (AGG_SHRINK_PROGRAM, 0x55)] {
+            leaves.push(AggregateLeaf {
+                zkvm_id: .LeanVm, chain_vkey: rvm.registry.chain_vkey([p, q, last], [0x33; 32]), public_values_hash: [hash; 32],
+            })
+        }
+        assert shown(aggregate_public_hash(leaves)?) == "0xaf92dd3ddacbd08aad57f67e7b7cfcd2640a2ca302e39a6e93c2c2d13bc61487"
+    }
+}
+
+/// Capacity of an empty transcript.
+const EMPTY: [field.Fp; 4] = [rvm.TRANSCRIPT_TAG, field.Fp.ZERO, field.Fp.ZERO, field.Fp.ZERO]
+
+/// Two transcripts. The second starts from `capacity`, or runs on.
+fn restarted(capacity: Option<[field.Fp; 4]>) -> rvm.Trace<Aggregate> needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let c = rvm.Circuit.new(rvm.public_words(public_of(.LeanVm, 1)))
+    c.absorb([rvm.ext(1), rvm.ext(2), rvm.ext(3), rvm.ext(4), rvm.ext(5)])
+    c.draw()
+    let running = c.capacity()
+    c.restart()
+    c.set_capacity(capacity ?? running)
+    c.absorb([rvm.ext(6), rvm.ext(7)])
+    c.draw()
+    Machine.two(TINY, c)?.trace()
+}
+
+/// The same table for the generic machine, which has no restarts.
+fn as_generic(main: Vec<field.Fp>, l: rvm.Layout, program: transcript.poseidon2.Digest) -> rvm.Trace<rvm.Layout> {
+    rvm.Trace { main: main.clone(), layout: l, program }
+}
+
+// The constraints fix the capacity at the restart, on that row alone.
+@timeout(ms: 120_000)
+test "the second transcript starts empty" {
+    provide { std.tasks.PoolTasks } {
+        let (claim, honest) = (public_of(.LeanVm, 1), restarted(.Some(EMPTY))?)
+        let air = honest.layout
+        assert (air.restart, air.layout.transcript) == (2, 4)
+        assert rvm.failing_rows(honest, claim)?.is_empty()
+        let (hash, marked) = (3 * air.layout.hash + 2, 3 * (air.layout.hash + 2) + 2)
+        for lane in 0..4u64 {
+            let capacity = EMPTY
+            capacity[lane] = capacity[lane].add(field.Fp.ONE)
+            assert rvm.failing_rows(restarted(.Some(capacity))?, claim)? == [marked]
+        }
+        // A sponge that runs on is a transcript of the generic machine only.
+        let chained = restarted(.None)?
+        assert rvm.failing_rows(chained, claim)? == [marked]
+        assert rvm.failing_rows(as_generic(chained.main, air.layout, chained.program), claim)?.is_empty()
+        assert rvm.failing_rows(as_generic(honest.main, air.layout, honest.program), claim)? == [marked]
+        // Another relation has its restart elsewhere.
+        for (restart, rows) in [(1u64, [marked - 3, marked]), (3, [marked, marked + 3])] {
+            let moved = rvm.Trace { main: honest.main.clone(), layout: Aggregate { restart, ..air }, program: honest.program }
+            assert rvm.failing_rows(moved, claim)? == rows
+        }
+        // The restart does not check the program digest a second time, and the end of the program hash still does.
+        honest.program.lanes[0] = honest.program.lanes[0].add(field.Fp.ONE)
+        assert rvm.failing_rows(honest, claim)? == [hash]
+    }
+}
+
+/// Records the machines that it is offered, and declines every job.
+layer Recorder(offered: view std.sync.Mutex<Vec<rvm.Machine>>): rvm.Accelerator {
+    fn lookup(job: rvm.Lookup, handles: [u64]) -> Option<u64> fails { rvm.RvmError } { .None }
+    fn commit(table: u64, log_domain: u32) -> u64 fails { rvm.RvmError } { fail .Statement }
+    fn start(job: rvm.Job, handles: [Option<u64>]) -> Option<u64> fails { rvm.RvmError } {
+        match job {
+            .Generic(m, _, _, _) => offered.with({ mut l => l.push(m) })
+            .Outer(_, _, _) => {}
+            .Fixed(_, _, _, _, _) => {}
+            .Late(_, _, _) => {}
+        }
+        .None
+    }
+    fn samples(session: u64, eq: [field.Ef], skip: u16) -> [field.Ef; 9] fails { rvm.RvmError } { fail .Statement }
+    fn fold(session: u64, coin: field.Ef, mut tail: [field.Ef]) fails { rvm.RvmError } { fail .Statement }
+    fn close(session: u64) {}
+}
+
+/// The machines that a backend sees in a proof. The proof has to verify.
+fn offers_of<M: rvm.Air + std.Copy + std.Eq + std.Shareable>(
+    key: rvm.Key<M>, claim: statement.PublicInputs, trace: rvm.Trace<M>,
+) -> Vec<rvm.Machine> needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator,
+} fails { rvm.RvmError } {
+    let offered: std.sync.Mutex<Vec<rvm.Machine>> = std.sync.Mutex.new([])
+    let proof = provide { Recorder(offered) } { try rvm.prove(key, claim, trace) }
+    let list = offered.into_inner()
+    rvm.verify(key, claim, proof?)?
+    list
+}
+
+/// A row is marked and constrained for the machine with restarts only.
+fn check_marked<M: rvm.Air + std.Copy>(
+    offered: rvm.Machine, air: M, l: rvm.Layout, row: u64, r: rvm.Relation<field.Ef>,
+) needs { std.test.Asserts } {
+    let (generic, v, marked) = (rvm.Machine.Generic(l), random_cells(5), offered.selectors_at_row(row))
+    assert marked == air.selectors_at_row(row)
+    assert marked[rvm.sel.HASH_LAST] == field.Ef.ONE
+    assert generic.selectors_at_row(row)[rvm.sel.HASH_LAST] == field.Ef.ZERO
+    let value = offered.evaluate(row_of(v), marked, r)
+    assert value == air.constraints(row_of(v), marked, r, .None)
+    assert value != generic.evaluate(row_of(v), marked, r)
+    assert offered.terms(row_of(v), marked, r).den == generic.terms(row_of(v), marked, r).den
+    assert offered.layout() == l && generic.layout() == l
+}
+
+// A backend is told which machine it proves. As the generic machine of the same layout it would drop the constraint at the
+// restart.
+@timeout(ms: 120_000)
+test "backends receive the restart" {
+    provide { std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu } {
+        let (policy, claim) = (rvm.Policy.insecure_test_only(9), public_of(.LeanVm, 9))
+        let c = rvm.Circuit.new(rvm.public_words(claim))
+        c.absorb([rvm.ext(11), rvm.ext(12), rvm.ext(13), rvm.ext(14), rvm.ext(15)])
+        c.draw()
+        c.restart()
+        c.absorb([rvm.ext(16), rvm.ext(17)])
+        c.draw()
+        let m = Machine.two(policy, c)?
+        let (key, trace) = (m.key(policy), m.trace())
+        let (air, this) = (key.layout, rvm.Machine.Aggregate(key.layout))
+        assert offers_of(key, claim, trace)? == [this]
+        let r = rvm.sample_relation(trace, rvm.public_words(claim))?
+        check_marked(this, air, air.layout, turn(air.layout, air.restart), r)
+    }
+}
+
+// Verifying the second child on the running sponge of the first fails, and the generic machine cannot complete a circuit with a
+// restart.
+@timeout(ms: 300_000)
+test "independent proofs need the restart" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let (proofs, claim, built) = (pair()?, public_of(.LeanVm, 1), Vec.with_capacity<rvm.Circuit>(2))
+        for restart in [true, false] {
+            let c = rvm.Circuit.new(rvm.public_words(claim))
+            for i in 0..2u64 {
+                if restart && i > 0 { c.restart() }
+                let (p, reader) = (proofs[i].key, rvm.recursion.ProofReader.new(proofs[i].bytes))
+                rvm.recursion.verify(
+                    mut c, .Digits, p.layout, p.policy.schedule()?, p.description()?, p.program, rvm.public_words(proofs[i].public),
+                    mut reader,
+                )
+            }
+            built.push(c)
+        }
+        let .Some(chained) = built.pop()?.finish(13) else { fail rvm.RvmError.Statement }
+        assert !rvm.failing_rows(chained.trace(), claim)?.is_empty()
+        let c = built.pop()?
+        assert c.clone().finish(13).is_none()
+        assert c.clone().finish_as(rvm.Layout.SHRINK_N20).is_none()
+        assert rvm.failing_rows(Machine.two(PAIR, c)?.trace(), claim)?.is_empty()
+    }
+}
+
+/// Statement cells with chosen values.
+fn statement_of(mut c: rvm.Circuit, words: [field.Ef; 13]) -> rvm.recursion.Statement {
+    let first = c.witnesses(words)
+    let s = rvm.recursion.Statement { program: [rvm.Var.ZERO; 4], public: [rvm.Var.ZERO; 9] }
+    for i in 0..4u64 { s.program[i] = first.at(i) }
+    for i in 0..9u64 { s.public[i] = first.at(4 + i) }
+    s
+}
+
+/// The empty circuit under [[complete_small]].
+fn small_circuit() -> rvm.Circuit { rvm.Circuit.new(rvm.public_words(public_of(.LeanVm, 1))) }
+
+/// Violated rows and block sizes of a small circuit.
+fn complete_small(move c: rvm.Circuit) -> (Vec<u64>, rvm.Layout) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let .Some(f) = c.finish(8) else { fail .Statement }
+    (rvm.failing_rows(f.trace(), public_of(.LeanVm, 1))?, f.layout)
+}
+
+// The constraints of a base element and of a short one are exact.
+@timeout(ms: 120_000)
+test "base elements are exact" {
+    provide { std.tasks.PoolTasks } {
+        let boundary: [u64; 7] = [
+            0, 1, (1 << 28) - 1, 1 << 28, 1 << 56, field.MODULUS - (1 << 32), field.MODULUS - 1,
+        ]
+        let c = small_circuit()
+        for x in boundary {
+            let v = c.witness(field.Ef.from_u64(x))
+            c.base_element(v)
+            c.base_power(v)
+        }
+        for x in [0u64, 255, 65_535] {
+            let v = c.witness(field.Ef.from_u64(x))
+            c.short(v)
+        }
+        assert complete_small(c)?.0.is_empty()
+        for limb in 1..3u64 {
+            for x in boundary {
+                for check in 0..3u64 {
+                    let (c, value) = (small_circuit(), field.Ef.from_u64(x))
+                    value.c[limb] = field.Fp.ONE
+                    let v = c.witness(value)
+                    match check {
+                        0 => c.short(v)
+                        1 => c.base_element(v)
+                        _ => c.base_power(v)
+                    }
+                    let (rows, l) = complete_small(c)?
+                    assert rows.len() == 1 && rows[0] >= l.digits_start() && rows[0] < l.memory_start()
+                }
+            }
+        }
+        let c = small_circuit()
+        let v = c.witness(field.Ef.from_u64(1 << 16))
+        c.short(v)
+        assert complete_small(c)?.0.len() == 1
+    }
+}
+
+// No packed word of a child may leave the base field.
+@timeout(ms: 120_000)
+test "extension words are rejected" {
+    provide { std.tasks.PoolTasks } {
+        let words: [field.Ef; 13] = [field.Ef.ZERO; 13]
+        for i in 0..13u64 { words[i] = field.Ef.from_u64(3 + i) }
+        for i in 0..13u64 {
+            for limb in 0..3u64 {
+                // Limb zero stands for the unchanged words.
+                let (c, other) = (small_circuit(), words)
+                if limb > 0 { other[i].c[limb] = field.Fp.TWO }
+                let s = statement_of(mut c, other)
+                leaf(mut c, s)
+                assert complete_small(c)?.0.is_empty() == (limb == 0)
+            }
+        }
+
+        // The digest row of the child key leaves the high limbs of its second cell open. Move a part of the zkVM there: the packed
+        // cell is the same for zkVM 7 and 6. One gate notices.
+        let packed: [field.Ef; 2] = [field.Ef.ZERO; 2]
+        for (i, zkvm) in [(0u64, 7u64), (1, 6)] {
+            let (c, other) = (small_circuit(), words)
+            other[4] = field.Ef.from_u64(zkvm)
+            let s = statement_of(mut c, other)
+            let made = leaf(mut c, s)
+            if i == 1 {
+                for cell in [made[0].at(1), made[1]] { c.forge(cell, c.get(cell).add(rvm.U)) }
+            }
+            packed[i] = c.get(made[1])
+            let (rows, l) = complete_small(c)?
+            assert rows.len() == i
+            for r in rows { assert r >= l.gates_start() && r < l.memory_start() }
+        }
+        assert packed[0] == packed[1]
+    }
+}
+
+/// A child as its words, for a circuit without a proof.
+struct Words { program: transcript.poseidon2.Digest, public: statement.PublicInputs }
+
+fn Words.leaf(w: Words) -> AggregateLeaf { AggregateLeaf.new(w.program, w.public) }
+
+/// Whether the circuit of the commitment accepts a claim about these children.
+fn commits_to(children: [Words], claim: statement.PublicInputs) -> bool needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (c, leaves) = (rvm.Circuit.new(rvm.public_words(claim)), Vec.with_capacity<[rvm.Var; 3]>(children.len()))
+    for w in children {
+        let (words, program, public): ([field.Ef; 13], [field.Ef; 4], [field.Ef; 9]) =
+            ([field.Ef.ZERO; 13], rvm.lift(w.program), rvm.lifted(rvm.public_words(w.public)))
+        for i in 0..4u64 { words[i] = program[i] }
+        for i in 0..9u64 { words[4 + i] = public[i] }
+        let s = statement_of(mut c, words)
+        leaves.push(leaf(mut c, s))
+    }
+    commit(mut c, leaves)
+    let .Some(f) = c.finish(9) else { fail .Statement }
+    rvm.failing_rows(f.trace(), claim)?.is_empty()
+}
+
+/// Words with a noncanonical first lane of the key, and with noncanonical lanes everywhere in the hash if `high`.
+fn odd_words(zkvm_id: statement.ZkVmId, seed: u64, program: u64, high: bool) -> Words {
+    let public = public_of(zkvm_id, seed)
+    rvm.put_lane(mut public.program_vkey, 0, field.MODULUS + 5)
+    if high { public.public_values_hash = [0xff; 32] }
+    Words { program: rvm.words_of(public_of(zkvm_id, program).program_vkey), public }
+}
+
+// The circuit and the native helper agree, also on noncanonical lanes.
+@timeout(ms: 120_000)
+test "the circuit computes the native commitment" {
+    provide { std.tasks.PoolTasks } {
+        let children = [odd_words(.LeanVm, 3, 4, true), odd_words(.Zisk, 9, 10, true)]
+        let (a, b) = (children[0].leaf(), children[1].leaf())
+        assert commits_to(children, Aggregate.statement([a, b])?)?
+        assert !commits_to(children, Aggregate.statement([b, a])?)?
+    }
+}
+
+/// Vectors of the commitment for other implementations. The same text as the Rust crate writes.
+struct Vectors { json: str, hashes: Vec<[u8; 32]> }
+
+fn Vectors.add(mut v: Vectors, name: str, leaves: [AggregateLeaf]) fails { rvm.RvmError } {
+    let (hash, lists): ([u8; 32], [str; 3]) = (aggregate_public_hash(leaves)?, ["", "", ""])
+    for i in 0..leaves.len() {
+        let comma = if i == 0 { "" } else { ", " }
+        lists[0].push("$comma${leaves[i].zkvm_id.to_u8()}")
+        lists[1].push("$comma\"${shown(leaves[i].chain_vkey)}\"")
+        lists[2].push("$comma\"${shown(leaves[i].public_values_hash)}\"")
+    }
+    v.json.push(",\n  \"$name\": {\n    \"zkvmIds\": [${lists[0]}],\n    \"chainVkeys\": [${lists[1]}],\n")
+    v.json.push("    \"publicValuesHashes\": [${lists[2]}],\n    \"hash\": \"${shown(hash)}\"\n  }")
+    v.hashes.push(hash)
+}
+
+test "the commitment vectors match the fixture" {
+    provide { std.sys.Host } {
+        let first = AggregateLeaf.new(rvm.words_of(word(1_000_003)), public_of(.LeanVm, 2))
+        let second = AggregateLeaf.new(rvm.words_of(word(3_000_009)), public_of(.Sp1, 4))
+        // Lanes at `p - 1`, `p`, `p + 1` and `2^64 - 1`.
+        let raw: [u8; 32] = [0xff; 32]
+        for i in 0..3u64 { rvm.put_lane(mut raw, i, field.MODULUS - 1 + i) }
+        let high = AggregateLeaf { zkvm_id: .Zisk, chain_vkey: raw, public_values_hash: raw }
+        let reduced = AggregateLeaf { zkvm_id: .Zisk, chain_vkey: rvm.canonical(raw), public_values_hash: rvm.canonical(raw) }
+        let id = AggregateLeaf { zkvm_id: .Zisk, ..first }
+        let head = "{\n  \"zkvmId\": ${statement.ZkVmId.Aggregate.to_u8()},\n  \"programVkey\": \"${shown(AGGREGATE_VKEY_V1)}\""
+        let v = Vectors { json: "$head,\n  \"leafTag\": \"0x4147474c00000001\"", hashes: [] }
+        assert AGG_LEAF_V1.to_u64() == 0x4147474c00000001
+        v.add("mixed", [first, second])?
+        v.add("reversed", [second, first])?
+        v.add("duplicate", [first, first])?
+        v.add("otherZkvm", [id, second])?
+        v.add("noncanonical", [high, second])?
+        v.add("canonical", [reduced, second])?
+        v.add("bothNoncanonical", [high, high])?
+        v.add("four", [first, second, first, second])?
+        v.add("fourReversedPairs", [second, first, first, second])?
+        v.json.push("\n}\n")
+        // Only the reduction modulo `p` identifies two of them.
+        for i in 0..v.hashes.len() {
+            for j in 0..i { assert (v.hashes[i] == v.hashes[j]) == ((j, i) == (4, 5)) }
+        }
+        let none: [AggregateLeaf] = []
+        assert (try aggregate_public_hash(none)) is .Err(.Statement)
+        assert (try aggregate_public_hash([first])) is .Err(.Statement)
+        assert (try aggregate_public_hash([first, second, first])) is .Err(.Statement)
+
+        // The formula, written out for one pair.
+        let (k, h) = (rvm.words_of(first.chain_vkey).lanes, rvm.words_of(first.public_values_hash).lanes)
+        let (w, g) = (rvm.words_of(second.chain_vkey).lanes, rvm.words_of(second.public_values_hash).lanes)
+        let want = rvm.leaf_digest([
+            field.Ef.ZERO, field.Ef.new(field.Fp.ZERO, field.Fp.from_u64(0x4147_474c_0000_0001), field.Fp.TWO),
+            field.Ef.new(k[0], k[1], k[2]), field.Ef.new(k[3], field.Fp.from_u64(3), h[0]), field.Ef.new(h[1], h[2], h[3]),
+            field.Ef.new(w[0], w[1], w[2]), field.Ef.new(w[3], field.Fp.ONE, g[0]), field.Ef.new(g[1], g[2], g[3]),
+        ])
+        assert v.hashes[0] == want.encode()
+        assert std.bytes.of_str(v.json) == std.sys.Fs.read("../core/l1-verifier/fixtures/aggregate_public.json")?
+    }
+}
+
+// One chain serves every combination of children.
+@timeout(ms: 120_000)
+test "one registration covers all batches" {
+    let (a, b, r) = (public_of(.LeanVm, 1), public_of(.Zisk, 2), rvm.registry.Registry.new())
+    assert r.add_chain(.Aggregate, Aggregate.programs())? == 0
+    let registered = r.register(.Aggregate, 0, AGGREGATE_VKEY_V1)?
+    let (x, y) = (AggregateLeaf.new(digest(2, 2, 2, 2), a), AggregateLeaf.new(digest(2, 2, 2, 2), b))
+    for leaves in [[x, y], [y, x], [x, x]] {
+        let (claim, l1) = (Aggregate.statement(leaves)?, Aggregate.l1_statement(leaves)?)
+        assert l1.program_vkey == registered
+        let .Some(entry) = r.lookup(l1) else { fail rvm.RvmError.Statement }
+        assert entry.vkey == AGGREGATE_VKEY_V1
+        // What the two shrink layers derive.
+        let shrink = rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: rvm.Layout.SHRINK_N20, program: Aggregate.SHRINK_PROGRAM }
+        assert rvm.recursion.outer_statement(shrink, rvm.recursion.outer_statement(Aggregate.KEY, claim)) == l1
+    }
+    assert rvm.canonical(AGGREGATE_VKEY_V1) == AGGREGATE_VKEY_V1
+}

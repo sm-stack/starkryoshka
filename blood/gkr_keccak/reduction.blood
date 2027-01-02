@@ -371,8 +371,9 @@ pub fn Game.combine<C: Channel, S: leanvm_verifier.Duplex<R>, R>(
         let b = claims[i].point.len() - 6
         let pad = one()
         for x in p[b..log] { pad = pad.mul(one().add(x)) }
-        let rows = leanvm_verifier.eq_eval(p[..b], claims[i].point[6..])?
-        value = value.add(scales[i].mul(pad).mul(rows).mul(dot(select, claims[i].lanes)).mul(dot(z[i], bits)))
+        // From left to right, as a recorder orders the terms of a sum by their creation.
+        let scale = scales[i].mul(pad).mul(leanvm_verifier.eq_eval(p[..b], claims[i].point[6..])?)
+        value = value.add(scale.mul(dot(select, claims[i].lanes)).mul(dot(z[i], bits)))
     }
     g.ledger.finish(sc.claim.add(value), [])
     (move p, move bits)

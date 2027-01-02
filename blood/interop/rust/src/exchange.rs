@@ -246,6 +246,7 @@ fn holds(kind: &str, fields: &[Vec<u8>]) -> bool {
         _ => leanvm::holds(kind, fields)
             .or_else(|| cores::holds(kind, fields))
             .or_else(|| crate::rvm::holds(kind, fields))
+            .or_else(|| crate::bridges::holds(kind, fields))
             .or_else(|| client_proofs::holds(kind, fields)),
     }
     .unwrap_or(false)

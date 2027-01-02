@@ -1,0 +1,430 @@
+/// Bit-sliced Keccak, transcript routing and independent Merkle paths.
+namespace rvm.leanvm
+
+/// Bytes of a block of Keccak-256.
+const RATE: u64 = 136
+
+/// Rows of [[Builder.keccak]] on `len` bytes. The first block is wired directly, each later one costs a row per byte.
+fn keccak_rows(len: u64) -> u64 {
+    // Parity, theta, rotations in pairs of bytes, then chi in pairs of lanes.
+    let round = 5 * 8 + 25 * 8 + 25 * 4 + 13 * 8
+    let blocks = len / RATE + 1
+    // A single padding byte merges both constants.
+    let padding = if len % RATE == RATE - 1 { 1u64 } else { 2 }
+    padding + blocks * 24 * round + (blocks - 1) * RATE
+}
+
+/// Cells with one kind of input, in order.
+struct Inputs { ids: Vec<u64>, at: u64 }
+
+fn Inputs.of(w: leanvm_verifier.Witness, kind: leanvm_verifier.Input) -> Inputs {
+    let ids: Vec<u64> = []
+    for id in 0..w.cells.len() { if w.cells[id].input == .Some(kind) { ids.push(id) } }
+    Inputs { ids: move ids, at: 0 }
+}
+
+/// The next cell. Rejects a recording that has too few.
+fn Inputs.take(mut q: Inputs) -> u64 fails { rvm.RvmError } {
+    if q.at == q.ids.len() { fail .Statement }
+    q.at += 1
+    q.ids[q.at - 1]
+}
+
+fn Inputs.is_done(q: Inputs) -> bool { q.at == q.ids.len() }
+
+/// Rotate two pairs of adjacent bytes to the left and keep the low byte of each. `width` masks the first one.
+fn Builder.rotate(mut b: Builder, pairs: [[Port; 2]; 2], shift: u64, width: u64) -> [Port; 2] {
+    let row = b.row(ROTATE)
+    b.flag(row, BITS)
+    b.flag(row, 32 + shift)
+    for i in 0..width { b.flag(row, 8 + i) }
+    let out = [Port.ZERO; 2]
+    for j in 0..2u64 {
+        let (x, y) = (pairs[j][0], pairs[j][1])
+        b.take_byte(row, 3 * j, x)
+        b.take_byte(row, 3 * j + 1, y)
+        let word = x.byte().to_u64() | y.byte().to_u64() << 8
+        let low = ((word << shift) | (word >> (16 - shift))) & if j == 0 { 0xff >> (8 - width) } else { 0xff }
+        out[j] = b.give_byte(row, 3 * j + 2, low.to_u8())
+    }
+    out
+}
+
+/// `x ^ y ^ z`, where `z` is byte `c` rotated left by one with the top bit of `d`.
+fn Builder.theta(mut b: Builder, x: Port, y: Port, c: Port, d: Port) -> Port {
+    let row = b.row(THETA)
+    b.flag(row, BITS)
+    b.take_byte(row, 0, x)
+    b.take_byte(row, 1, y)
+    b.take_byte(row, 2, c)
+    b.take_byte(row, 3, d)
+    let shifted = (c.byte().to_u64() << 1 & 0xff) | d.byte().to_u64() >> 7
+    b.give_byte(row, 4, x.byte() ^ y.byte() ^ shifted.to_u8())
+}
+
+/// One round on the 200 bytes of `s`.
+fn Builder.round(mut b: Builder, mut s: [Port; 200], rc: u64) {
+    let parity = [[Port.ZERO; 8]; 5]
+    for x in 0..5u64 {
+        for j in 0..8u64 {
+            let (row, sum) = (b.row(PARITY), 0u8)
+            b.flag(row, BITS)
+            for y in 0..5u64 {
+                let v = s[8 * (x + 5 * y) + j]
+                b.take_byte(row, y, v)
+                sum ^= v.byte()
+            }
+            parity[x][j] = b.give_byte(row, 5, sum)
+        }
+    }
+    let t = [Port.ZERO; 200]
+    for i in 0..25u64 {
+        let (left, right, theta) = ((i + 4) % 5, (i + 1) % 5, [Port.ZERO; 8])
+        for j in 0..8u64 { theta[j] = b.theta(s[8 * i + j], parity[left][j], parity[right][j], parity[right][(j + 7) % 8]) }
+        let (turn, to) = (leanvm_verifier.KECCAK_RHO[i], leanvm_verifier.KECCAK_PI[i])
+        for j in 0..4u64 {
+            let pairs = [[Port.ZERO; 2]; 2]
+            for h in 0..2u64 {
+                let at = (2 * j + h + 8 - turn / 8) % 8
+                pairs[h] = [theta[at], theta[(at + 7) % 8]]
+            }
+            let made = b.rotate(pairs, turn % 8, 8)
+            for h in 0..2u64 { t[8 * to + 2 * j + h] = made[h] }
+        }
+    }
+    // Pair lanes across rows, keeping lane zero in the first group.
+    for i in 0..13u64 {
+        for j in 0..8u64 {
+            let row = b.row(CHI)
+            b.flag(row, BITS)
+            for h in 0..2u64 {
+                let lane = 2 * i + h
+                if lane == 25 { continue }
+                let v = [Port.ZERO; 3]
+                for d in 0..3u64 {
+                    v[d] = t[8 * (lane / 5 * 5 + (lane + d) % 5) + j]
+                    b.take_byte(row, 4 * h + d, v[d])
+                }
+                let x = v[0].byte() ^ ((v[1].byte() ^ 0xff) & v[2].byte())
+                if lane == 0 {
+                    let constant = (rc >> (8 * j)) & 0xff
+                    x ^= constant.to_u8()
+                    for c in 0..8u64 { b.fix(row, 32 + c, bit(constant, c)) }
+                }
+                s[8 * lane + j] = b.give_byte(row, 4 * h + 3, x)
+            }
+        }
+    }
+}
+
+/// Keccak-256.
+fn Builder.keccak(mut b: Builder, data: [Port]) -> [Port; 32] {
+    let (input, zero) = (data.to_vec(), b.zero)
+    if input.len() % RATE == RATE - 1 {
+        input.push(b.constant(129))
+    } else {
+        input.push(b.constant(1))
+        while input.len() % RATE != RATE - 1 { input.push(zero) }
+        input.push(b.constant(128))
+    }
+    let s = [zero; 200]
+    for i in 0..input.len() / RATE {
+        for j in 0..RATE {
+            let x = input[RATE * i + j]
+            s[j] = if i == 0 { x } else { b.theta(s[j], x, zero, zero) }
+        }
+        for rc in leanvm_verifier.KECCAK_RC { b.round(mut s, rc) }
+    }
+    let out = [zero; 32]
+    for i in 0..32u64 { out[i] = s[i] }
+    out
+}
+
+/// Constrain `left < right` as big-endian numbers.
+fn Builder.less(mut b: Builder, left: [Port], right: [Port]) {
+    let carry = b.zero
+    for n in 0..left.len() {
+        let (x, y, row) = (left[left.len() - 1 - n], right[left.len() - 1 - n], b.row(SUB))
+        b.flag(row, BITS)
+        b.take_byte(row, 0, x)
+        b.take_byte(row, 1, y)
+        b.read(row, 8, carry)
+        b.set(row, 40, carry.value)
+        let (borrow, diff) = (carry.byte().to_u64(), 0u64)
+        for i in 0..8u64 {
+            b.set(row, 24 + i, field.Fp.from_u64(borrow))
+            let u = x.byte().to_u64() >> i & 1
+            let v = (y.byte().to_u64() >> i & 1) + borrow
+            borrow = if u < v { 1 } else { 0 }
+            diff |= ((u + 2 * borrow - v) & 1) << i
+        }
+        b.bits(row, 16, diff.to_u8())
+        let value = field.Fp.from_u64(borrow)
+        b.set(row, 32, value)
+        b.set(row, 41, value)
+        carry = b.write(row, 9, value)
+    }
+    let one = b.constant(1)
+    b.same([carry], [one])
+}
+
+/// The digest of a sorted list of claims.
+fn Builder.list(mut b: Builder, claims: [[u8; 80]]) -> [Port; 32] {
+    let (last, input): (Vec<Port>, Vec<Port>) = ([], [])
+    for claim in claims {
+        let bytes = b.private(claim)
+        if last.len() != 0 { b.less(last, bytes) }
+        // The digest has the two halves of the key in the other order.
+        for i in 20..40u64 { input.push(bytes[i]) }
+        for i in 0..20u64 { input.push(bytes[i]) }
+        for i in 40..bytes.len() { input.push(bytes[i]) }
+        last = move bytes
+    }
+    b.keccak(input)
+}
+
+/// The sponge after its domain and up to 40 bytes of input.
+fn Builder.seed(mut b: Builder, iv: [u8; 32], input: [Port]) -> [Port; 16] {
+    let (data, zero) = (b.literal(iv), b.zero)
+    data.append_copy(input.to_vec())
+    data.append_copy(Vec.filled(72 - data.len(), zero))
+    let (state, lanes) = ([zero; 16], b.pack(data))
+    for i in 0..12u64 { state[i] = lanes[i] }
+    state[12] = b.constant(0x4c45_414e_0000_0003)
+    b.poseidon(state)
+}
+
+/// Four bytes of a lane that is not the last canonical one.
+fn Builder.draw(mut b: Builder, value: Port) -> [Port; 4] {
+    let (_, bytes) = b.canonical(value.value, .Some(value), .Draw)
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+/// Constrain public lane `i` to these eight bytes, the highest first.
+fn Builder.public_lane(mut b: Builder, i: u64, bytes: [Port]) {
+    let row = b.row(PUBLIC)
+    b.flag(row, 32 + i)
+    for j in 0..8u64 { b.get(row, j, bytes[j]) }
+}
+
+/// Expose a digest as the public values hash.
+fn Builder.public_digest(mut b: Builder, digest: [Port; 32]) { for i in 0..4u64 { b.public_lane(i, digest[8 * i..8 * i + 8]) } }
+
+fn hash_literal(data: [u8]) -> [u8; 32] { provide { leanvm_verifier.Trace.Off } { leanvm_verifier.keccak_hash(data).bytes } }
+
+/// The statement digest from the claims and the deferred evaluation.
+fn Builder.statement(
+    mut b: Builder, e: Execution, claims: leanvm_verifier.AggregateClaims, sources: [Vec<Port>],
+) -> [Port; 32] fails { rvm.RvmError } {
+    let (data, zero) = (b.literal(e.iv), b.zero)
+    let list = b.list(claims.lean_xmss)
+    data.append_copy(list[..].to_vec())
+    let list = b.list(claims.lean_sphincs)
+    data.append_copy(list[..].to_vec())
+    let .Some(root) = claims.da_commitment else { fail .Statement }
+    let pair = b.private(root)
+    let da = b.seed(hash_literal(b"leanDA/rs-membership/v1"), pair)
+    for i in 0..6u64 {
+        let drawn = b.draw(da[i])
+        pair.append_copy(drawn[..].to_vec())
+    }
+    pair.append_copy(Vec.filled(64 - pair.len(), zero))
+    let pair = b.keccak(pair)
+    data.append_copy(pair[..].to_vec())
+    for id in Inputs.of(e.w, .Deferred).ids { data.append_copy(sources[id].clone()) }
+    while data.len() % 16 != 0 { data.push(zero) }
+    let digest = b.keccak(data)
+    b.public_digest(digest)
+    let words = Inputs.of(e.w, .Public)
+    for j in [0u64, 2, 1, 3, 4, 4] {
+        let source = words.take()?
+        if j == 4 { b.vanish(sources[source]) } else { b.same(sources[source], digest[8 * j..8 * j + 8]) }
+    }
+    digest
+}
+
+/// A commitment as lanes, and as the two blocks of 24 bytes that the transcript absorbs.
+@derive(Copy)
+struct Root { hash: [Port; 4], halves: [[Port; 24]; 2] }
+
+/// Decompose a commitment.
+fn Builder.commitment(mut b: Builder, root: transcript.poseidon2.Digest) -> Root {
+    let zero = b.zero
+    let out = Root { hash: [zero; 4], halves: [[zero; 24]; 2] }
+    for i in 0..4u64 {
+        let (p, bytes) = b.canonical(root.lanes[i], .None, .Plain)
+        for j in 0..8u64 { out.halves[i / 2][8 * (i % 2) + j] = bytes[7 - j] }
+        out.hash[i] = p
+    }
+    out
+}
+
+/// Absorb a block of 24 bytes as summand `i` of a duplex.
+fn Builder.block(mut b: Builder, mut state: [Port; 16], i: u64, bytes: [Port], one: Port) {
+    let lanes = b.pack(bytes)
+    for j in 0..4u64 { state[5 * i + j] = lanes[j] }
+    state[5 * i + 4] = one
+}
+
+/// Every challenge equals the bytes of the lanes that it was drawn from. The first `skip` draws belong to others.
+fn Builder.challenges(
+    mut b: Builder, w: leanvm_verifier.Witness, sources: [Vec<Port>], states: [[Port; 16]], skip: u64,
+) fails { rvm.RvmError } {
+    let at = skip
+    for id in Inputs.of(w, .Challenge).ids {
+        for i in 0..sources[id].len() / 4 {
+            if at >= w.draws.len() { fail .Statement }
+            let d = w.draws[at]
+            let drawn = b.draw(states[d.permutation][d.lane])
+            b.same(drawn, sources[id][4 * i..4 * i + 4])
+            at += 1
+        }
+    }
+    if at != w.draws.len() { fail .Statement }
+}
+
+/// The transcript: two starts, the eight commitments, every message and every challenge. Gives the commitments.
+fn Builder.duplex(mut b: Builder, e: Execution, sources: [Vec<Port>], digest: [Port; 32]) -> Vec<Root> fails { rvm.RvmError } {
+    let (w, zero): (view leanvm_verifier.Witness, Port) = (e.w, b.zero)
+    // Four execution roots. The fixed bytecode root is followed by the opening's three folded roots.
+    if w.digests.len() != 7 { fail .Statement }
+    let roots: Vec<Root> = []
+    for j in 0..8u64 {
+        let root = b.commitment(if j < 4 { w.digests[j] } else if j == 4 { e.bytecode } else { w.digests[j - 1] })
+        if j == 4 {
+            let fixed = b.constants(e.bytecode.lanes)
+            b.same(root.hash, fixed)
+        }
+        roots.push(root)
+    }
+    let states: Vec<[Port; 16]> = [[zero; 16]]
+    let domain = b"starkryoshka/leanvm/bytecode/v2".to_vec()
+    domain.push_bytes(e.iv)
+    let (starts, halves) = (0u64, 0u64)
+    let one = b.constant(1)
+    let nonce = b.constant(4)
+    for i in 1..w.messages.len() {
+        let (input, before) = ([zero; 16], states.len() - 1)
+        for j in 12..16u64 { input[j] = states[before][j] }
+        let state = match w.messages[i] {
+            .Start => {
+                starts += 1
+                if starts == 1 { b.seed(e.iv, digest) } else { b.seed(hash_literal(domain), []) }
+            }
+            .Nonce(id) => {
+                let lanes = b.pack(sources[id])
+                for j in 0..4u64 { input[j] = lanes[j] }
+                input[4] = nonce
+                let out = b.poseidon(input)
+                b.canonical(out[0].value, .Some(out[0]), .Work)
+                out
+            }
+            .Duplex(values) => {
+                for j in 0..values.len() {
+                    if values[j] is .Some(id) {
+                        if sources[id].len() != 24 { fail .Statement }
+                        b.block(mut input, j, sources[id], one)
+                    } else {
+                        if halves == 2 * roots.len() { fail .Statement }
+                        let bytes = roots[halves / 2].halves[halves % 2]
+                        b.block(mut input, j, bytes, one)
+                        halves += 1
+                    }
+                }
+                b.poseidon(input)
+            }
+        }
+        states.push(state)
+    }
+    if starts != 2 || halves != 2 * roots.len() { fail .Statement }
+    b.challenges(w, sources, states, 6)?
+    roots
+}
+
+/// Bits `offset..offset + depth` of a challenge are the index `word`.
+fn Builder.query(mut b: Builder, sample: [Port], offset: u64, depth: u64, word: [Port]) {
+    let (bytes, zero, i): (Vec<Port>, Port, u64) = ([], b.zero, 0)
+    while i < depth {
+        let (at, shift) = ((offset + i) / 8, (offset + i) % 8)
+        let pair = if shift == 0 { [sample[at], zero] } else { [if at + 1 < sample.len() { sample[at + 1] } else { zero }, sample[at]] }
+        let made = b.rotate([pair, [zero, zero]], (8 - shift) % 8, std.num.min(depth - i, 8))
+        bytes.push(made[0])
+        i += 8
+    }
+    bytes.append_copy(Vec.filled(8 - bytes.len(), zero))
+    b.same(bytes, word)
+}
+
+/// The digest of a row of words.
+fn Builder.leaf(mut b: Builder, leaf: [Port]) -> [Port; 4] {
+    let zero = b.zero
+    let state = [zero; 16]
+    state[12] = b.constant(0x4c45_414e_0000_0001)
+    state[13] = b.constant(leaf.len() / 8)
+    let (input, at) = (state, 0u64)
+    while at < leaf.len() {
+        let to = std.num.min(at + 72, leaf.len())
+        let lanes = b.pack(leaf[at..to])
+        input = [zero; 16]
+        for i in 12..16u64 { input[i] = state[i] }
+        for i in 0..lanes.len() { input[i] = lanes[i] }
+        state = b.poseidon(input)
+        at = to
+    }
+    b.feed(input, state)
+}
+
+/// Authenticate a row at `index` under `root`.
+fn Builder.merkle(mut b: Builder, leaf: [Port], index: [Port], path: leanvm_verifier.Path, root: [Port; 4]) {
+    let (child, zero) = (b.leaf(leaf), b.zero)
+    let domain = b.constant(0x4c45_414e_0000_0002)
+    for level in 0..path.siblings.len() {
+        let (row, byte) = (b.row(ROUTE), index[level / 8])
+        b.get(row, 12, byte)
+        b.bits(row, 16, byte.byte())
+        b.flag(row, 32 + level % 8)
+        let (side, parent) = (byte.byte().to_u64() >> (level % 8) & 1, [zero; 16])
+        for j in 0..4u64 {
+            b.get(row, 8 + j, child[j])
+            for s in 0..2u64 {
+                let v = if s == side { child[j].value } else { path.siblings[level].lanes[j] }
+                parent[4 * s + j] = b.put(row, 4 * s + j, v)
+            }
+        }
+        parent[12] = domain
+        let state = b.poseidon(parent)
+        child = b.feed(parent, state)
+    }
+    b.same(child, root)
+}
+
+/// Queries of the eight commitments of leanVM.
+const QUERIES: [u64; 8] = [56, 32, 23, 18, 66, 38, 26, 21]
+
+/// Every hash of a leanVM verification.
+fn Builder.hashes(
+    mut b: Builder, e: Execution, claims: leanvm_verifier.AggregateClaims, sources: [Vec<Port>],
+) fails { rvm.RvmError } {
+    let digest = b.statement(e, claims, sources)?
+    let roots = b.duplex(e, sources, digest)?
+    let (w, next): (view leanvm_verifier.Witness, u64) = (e.w, 0)
+    let (leaves, queries) = (Inputs.of(w, .Leaf), Inputs.of(w, .Query))
+    for i in 0..8u64 {
+        for _ in 0..QUERIES[i] {
+            if next >= w.paths.len() || next >= w.queries.len() { fail .Statement }
+            let (q, index) = (w.queries[next], queries.take()?)
+            b.query(sources[q.sample], q.offset, q.bits, sources[index])
+            let words: Vec<Port> = []
+            while words.len() < 8 * w.paths[next].words.len() { words.append_copy(sources[leaves.take()?].clone()) }
+            if i % 4 == 0 {
+                // The words of a first row are stored from the last to the first.
+                let (from, n) = (words.clone(), words.len() / 8)
+                for j in 0..words.len() { words[j] = from[8 * (n - 1 - j / 8) + j % 8] }
+            }
+            for j in 0..w.paths[next].zeros { b.vanish(words[8 * j..8 * j + 8]) }
+            b.merkle(words, sources[index], w.paths[next], roots[i].hash)
+            next += 1
+        }
+    }
+    if !leaves.is_done() || !queries.is_done() || next != w.paths.len() || next != w.queries.len() { fail .Statement }
+}

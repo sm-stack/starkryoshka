@@ -1,0 +1,201 @@
+/// The leanPCS openings of a recorded verification, for every application on top of leanPCS. Only trusted circuit parameters
+/// affect the fixed columns.
+namespace rvm.leanvm
+
+/// Sources, edges and the constants of the graph. Gives the bytes of every source.
+fn Builder.arithmetic(mut b: Builder, w: leanvm_verifier.Witness) -> Vec<Vec<Port>> needs { std.tasks.Tasks } {
+    let sources = b.sources(w)
+    b.edges(w)
+    b.zero = b.constant(0)
+    for id in 0..sources.len() {
+        if w.cells[id].input.is_none() { b.fixed_cell(w.cells[id].word, sources[id]) }
+    }
+    sources
+}
+
+/// A commitment that the key fixes.
+fn Builder.fixed_root(mut b: Builder, root: transcript.poseidon2.Digest) -> Root {
+    let (made, fixed) = (b.commitment(root), b.constants(root.lanes))
+    b.same(made.hash, fixed)
+    made
+}
+
+/// Commitments that a verification read from its proof, in order.
+struct Roots { all: Vec<Root>, at: u64 }
+
+fn Builder.recorded_roots(mut b: Builder, w: leanvm_verifier.Witness) -> Roots {
+    let all = Vec.with_capacity<Root>(w.digests.len())
+    for d in w.digests { all.push(b.commitment(d)) }
+    Roots { all: move all, at: 0 }
+}
+
+fn Roots.take(mut q: Roots) -> Root fails { rvm.RvmError } {
+    if q.at == q.all.len() { fail .Statement }
+    q.at += 1
+    q.all[q.at - 1]
+}
+
+/// An opening of a table of `n` variables. A paired table has its rows at the same queries.
+@derive(Copy)
+struct Table { n: u64, root: Root, paired: Option<Root> }
+
+/// The rows that one commitment opens. With `reuse`, the queries are those of the commitment before it.
+@derive(Copy)
+priv struct Level { hash: [Port; 4], queries: u64, depth: u64, words: u64, reuse: bool }
+
+/// The leanPCS configuration for `n` variables at this rate. Rejects unsupported sizes.
+fn config_of(rate: rvm.leanpcs.RateProfile, n: u64) -> leanvm_verifier.WhirConfig fails { rvm.RvmError } {
+    match rate {
+        .Rate16 => suite_config<leanpcs.Poseidon2Goldilocks>(n)?
+        .Rate4 => suite_config<leanpcs.Poseidon2Rate4>(n)?
+    }
+}
+
+priv fn suite_config<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    n: u64,
+) -> leanvm_verifier.WhirConfig fails { rvm.RvmError } {
+    provide { leanvm_verifier.Trace.Off } {
+        leanpcs.schedule<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(n) catch { _ => fail .Statement }
+    }
+}
+
+/// Blocks of a transcript prefix, with zeros after its end. The transcript absorbs a block from its last byte.
+fn Builder.prefix(mut b: Builder, bytes: [u8]) -> Vec<[Port; 24]> {
+    let (out, at): (Vec<[Port; 24]>, u64) = ([], 0)
+    while at < bytes.len() {
+        let block: [u8; 24] = [0; 24]
+        for i in 0..std.num.min(24, bytes.len() - at) { block[23 - i] = bytes[at + i] }
+        out.push(b.literal_block(block))
+        at += 24
+    }
+    out
+}
+
+fn Builder.literal_block(mut b: Builder, bytes: [u8; 24]) -> [Port; 24] {
+    let (made, out) = (b.literal(bytes), [Port.ZERO; 24])
+    for i in 0..24u64 { out[i] = made[i] }
+    out
+}
+
+/// Every hash of the openings of `tables`, whose transcript starts with `literals`. `roots` gives the folded commitments.
+fn Builder.openings(
+    mut b: Builder, rate: rvm.leanpcs.RateProfile, w: leanvm_verifier.Witness, sources: [Vec<Port>],
+    move literals: Vec<[Port; 24]>, mut roots: Roots, tables: [Table],
+) fails { rvm.RvmError } {
+    let (levels, work): (Vec<Level>, Vec<u32>) = ([], [])
+    for t in tables {
+        let (config, remaining) = (config_of(rate, t.n)?, t.n)
+        for level in 0..config.queries.len() {
+            let root = if level == 0 { t.root } else { roots.take()? }
+            for half in root.halves { literals.push(half) }
+            let (folds, queries) = (config.folds[level], config.queries[level])
+            remaining -= folds
+            let depth = remaining + config.log_inv_rates[level]
+            let words = if level == 0 { 1u64 << folds } else { 3u64 << folds }
+            levels.push(Level { hash: root.hash, queries, depth, words, reuse: false })
+            if level == 0 && t.paired is .Some(other) {
+                for half in other.halves { literals.push(half) }
+                levels.push(Level { hash: other.hash, queries, depth, words, reuse: true })
+            }
+            if config.fold_grind[level] != 0 { for _ in 0..folds { work.push(config.fold_grind[level]) } }
+            work.push(config.shape.grind)
+        }
+    }
+    if roots.at != roots.all.len() { fail .Statement }
+    b.app_duplex(w, sources, literals, work, tables.len() + 1)?
+    let (leaves, queries) = (Inputs.of(w, .Leaf), Inputs.of(w, .Query))
+    let (path, slot, positions): (u64, u64, Vec<u64>) = (0, 0, [])
+    for level in levels {
+        if !level.reuse { positions = [] }
+        for i in 0..level.queries {
+            if path == w.paths.len() { fail .Statement }
+            let p = w.paths[path]
+            if p.zeros != 0 || p.siblings.len() != level.depth || p.words.len() != level.words { fail .Statement }
+            if !level.reuse {
+                // Both paths of a pair use the very same ports.
+                let index = queries.take()?
+                if slot == w.queries.len() { fail .Statement }
+                let q = w.queries[slot]
+                let placed = q.bits == level.depth && q.offset == (i % (192 / level.depth)) * level.depth
+                if !placed || q.sample >= w.cells.len() || w.cells[q.sample].input != .Some(.Challenge) { fail .Statement }
+                if sources[q.sample].len() != 24 || sources[index].len() != 8 { fail .Statement }
+                b.query(sources[q.sample], q.offset, level.depth, sources[index])
+                positions.push(index)
+                slot += 1
+            }
+            if i >= positions.len() { fail .Statement }
+            // The lanes of the first level and the triples of the others are ascending.
+            let words: Vec<Port> = []
+            while words.len() < 8 * level.words { words.append_copy(sources[leaves.take()?].clone()) }
+            if words.len() != 8 * level.words { fail .Statement }
+            b.merkle(words, sources[positions[i]], p, level.hash)
+            path += 1
+        }
+    }
+    if !leaves.is_done() || !queries.is_done() || path != w.paths.len() || slot != w.queries.len() { fail .Statement }
+}
+
+/// The transcript: `tags` tagged starts, `literals` where no source was absorbed, and a grind for every entry of `work`.
+priv fn Builder.app_duplex(
+    mut b: Builder, w: leanvm_verifier.Witness, sources: [Vec<Port>], literals: [[Port; 24]], work: [u32], tags: u64,
+) fails { rvm.RvmError } {
+    let zero = b.zero
+    let (states, capacity): (Vec<[Port; 16]>, [Port; 4]) = ([], [zero; 4])
+    let one = b.constant(1)
+    let nonce = b.constant(4)
+    if w.tags.len() != tags { fail .Statement }
+    let (tag, literal, ground) = (0u64, 0u64, 0u64)
+    for round in 0..w.messages.len() {
+        if tag < tags && w.tags[tag].at == round {
+            let domain = b.constant(w.tags[tag].domain)
+            capacity = [domain, b.constant(w.tags[tag].header), zero, zero]
+            tag += 1
+        }
+        let input = [zero; 16]
+        for j in 0..4u64 { input[12 + j] = capacity[j] }
+        let output = match w.messages[round] {
+            .Start => fail .Statement
+            .Nonce(id) => {
+                let lanes = b.pack(sources[id])
+                for j in 0..4u64 { input[j] = lanes[j] }
+                input[4] = nonce
+                let out = b.poseidon(input)
+                if ground == work.len() { fail .Statement }
+                b.work(out[0], work[ground].to_u64())
+                ground += 1
+                out
+            }
+            .Duplex(values) => {
+                for i in 0..values.len() {
+                    if values[i] is .Some(id) {
+                        let padded = [zero; 24]
+                        for j in 0..sources[id].len() { padded[j] = sources[id][j] }
+                        b.block(mut input, i, padded, one)
+                    } else {
+                        if literal == literals.len() { fail .Statement }
+                        b.block(mut input, i, literals[literal], one)
+                        literal += 1
+                    }
+                }
+                b.poseidon(input)
+            }
+        }
+        for j in 0..4u64 { capacity[j] = output[12 + j] }
+        states.push(output)
+    }
+    b.challenges(w, sources, states, 0)?
+    if tag != tags || literal != literals.len() || ground != work.len() { fail .Statement }
+}
+
+/// The low `bits` bits of a lane are zero. The work selector checks exactly 17 bits. Shorter grinds use whole bytes and a
+/// masked rotation of the next one.
+priv fn Builder.work(mut b: Builder, lane: Port, bits: u64) {
+    let (_, bytes) = b.canonical(lane.value, .Some(lane), if bits == 17 { .Work } else { .Plain })
+    if bits == 17 { return }
+    let zero = b.zero
+    b.vanish(bytes[..bits / 8])
+    if bits % 8 != 0 {
+        let low = b.rotate([[bytes[bits / 8], zero], [zero, zero]], 0, bits % 8)
+        b.vanish([low[0]])
+    }
+}

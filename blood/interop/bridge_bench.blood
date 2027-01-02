@@ -1,0 +1,211 @@
+/// Bridges of client proofs and both aggregates. `rust/src/bridge_bench.rs` runs the same work under the same names. Times are
+/// milliseconds.
+///
+/// Every machine starts from a proof that is checked in, so that a run of one benchmark has the memory of that one alone.
+namespace interop.bridge_bench
+
+priv const PARTS: [str; 9] = [
+    "record", "tables", "n25_prove", "n25_verify", "n25_bytes", "n22_witness", "n22_prove", "n22_verify", "n22_bytes",
+]
+priv const TOP: [str; 4] = ["witness", "prove", "verify", "bytes"]
+
+/// A file of the L1 verifier's crate. The benchmarks run in the directory of the Blood workspace.
+fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("../core/l1-verifier/fixtures/$name")?
+}
+
+fn word(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = b[i] }
+    out
+}
+
+fn lanes(b: [u8]) -> transcript.poseidon2.Digest fails { rvm.RvmError } {
+    let .Some(d) = interop.exchange.lanes(b) else { fail .Encoding }
+    d
+}
+
+pub fn run() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder } fails {
+    rvm.RvmError, std.sys.IoError, std.Malformed, leanvm_verifier.VerifierError,
+} {
+    provide { transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu } {
+        if interop.rvm_bench.selected("bridge_leanvm", PARTS) {
+            let c = upstream()?
+            bridge("leanvm") { try c.record() }?
+        }
+        if interop.rvm_bench.selected("bridge_leanpcs", PARTS) {
+            let c = rvm.leanpcs.Client.decode(fixture("leanpcs.client")?)?
+            bridge("leanpcs") { try rvm.leanpcs.record<leanpcs.Poseidon2Goldilocks>(c.vk, c.public, c.proof) }?
+        }
+        if interop.rvm_bench.selected("bridge_gkr_keccak", PARTS) {
+            let c = rvm.gkr_keccak.Client.decode(fixture("gkr_keccak.client")?)?
+            bridge("gkr_keccak") { try rvm.gkr_keccak.record<leanpcs.Poseidon2Goldilocks>(c.public, c.proof) }?
+        }
+        if interop.rvm_bench.selected("aggregate2", TOP) {
+            let c = children("aggregate.json", ["aggregate_leanvm.n20", "aggregate_gkr_keccak.n20"])?
+            aggregate("aggregate2", rvm.aggregate.Aggregate.KEY) { try two(c) }?
+        }
+        if interop.rvm_bench.selected("aggregate4", TOP) {
+            let c = children("aggregate4.json", [
+                "aggregate_leanvm.n20", "aggregate4_gkr_keccak.n20", "aggregate4_gkr_keccak.n20", "aggregate_leanvm.n20",
+            ])?
+            aggregate("aggregate4", rvm.aggregate.Aggregate4.KEY) { try four(c) }?
+        }
+    }
+}
+
+priv fn two(c: [Leaf]) -> (statement.PublicInputs, rvm.Trace<rvm.aggregate.Aggregate>) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (public, m) = rvm.aggregate.aggregate([c[0].child(), c[1].child()])?
+    (public, m.trace())
+}
+
+priv fn four(c: [Leaf]) -> (statement.PublicInputs, rvm.Trace<rvm.aggregate.Aggregate4>) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (public, m) = rvm.aggregate.aggregate4([c[0].child(), c[1].child(), c[2].child(), c[3].child()])?
+    (public, m.trace())
+}
+
+/// The first aggregate proof from upstream with an opening of the guest's program.
+struct Upstream { proof: Vec<u8>, claims: leanvm_verifier.AggregateClaims, iv: [u8; 32], opening: Vec<u8> }
+
+fn upstream() -> Upstream needs { std.sys.Fs } fails { std.sys.IoError, leanvm_verifier.VerifierError } {
+    Upstream {
+        proof: leanvm_verifier.fixture("leanvm.proof")?, claims: leanvm_verifier.claims_of("leanvm.claims")?,
+        iv: leanvm_verifier.guest_iv()?, opening: leanvm_verifier.fixture("leanvm.opening")?,
+    }
+}
+
+fn Upstream.record(u: Upstream) -> rvm.leanvm.Recorded<rvm.leanvm.LeanVm> fails { rvm.RvmError } {
+    rvm.leanvm.Recorded {
+        air: rvm.leanvm.LeanVm {},
+        execution: rvm.leanvm.Execution.new(u.proof, u.claims, u.iv, lanes(u.opening[..32])?, u.opening[32..])?,
+    }
+}
+
+/// The checked-in key of a client's first proof, and its statement.
+fn registration(
+    name: str, e: rvm.leanvm.Execution,
+) -> (rvm.late.Key, statement.PublicInputs) needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } {
+    let key = fixture("$name.key")?
+    let .Some(first) = field.Fp.from_be_bytes(interop.exchange.eight(key[32..40]) ?? [0xff; 8]) else { fail .Encoding }
+    let public = statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: word(key[40..]), public_values_hash: word(key[72..]) }
+    (e.key(rvm.late.Commitment { root: lanes(key[..32])?, first }), public)
+}
+
+/// Record a client's verification, build the tables, prove them, and prove the bridge of the checked-in proof of the same
+/// tables.
+priv fn bridge<A: rvm.late.Air + std.Copy + std.Shareable>(
+    name: str, record: () -> Result<rvm.leanvm.Recorded<A>, rvm.RvmError>,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } {
+    let prefix = "bridge_$name"
+    let w = interop.rvm_bench.Watch.new()
+    for _ in 0..if interop.rvm_bench.selected(prefix, ["record"]) { 5u64 } else { 0 } {
+        w.go()
+        let made = record()?
+        w.stop()
+        let _ = made.execution.pvh[0].black_box()
+    }
+    w.report(prefix, "record")?
+    let rvm.leanvm.Recorded { air, execution } = record()?
+    let (key, public) = registration(name, execution)?
+    provide { rvm.leanvm.Prover(execution) } { first_machine(name, air, key, public)? }
+    let parts = ["n22_witness", "n22_prove", "n22_verify", "n22_bytes"]
+    if !interop.rvm_bench.selected(prefix, parts) { return }
+    let (n25, policy) = (fixture("$name.n25")?, rvm.Policy.BRIDGE_N22)
+    let w = interop.rvm_bench.Watch.new()
+    for _ in 0..if interop.rvm_bench.selected(prefix, ["n22_witness"]) { 3u64 } else { 0 } {
+        w.go()
+        let s = outer(policy, air, key, public, n25)?
+        w.stop()
+        let _ = s.trace.main[0].to_u64().black_box()
+    }
+    w.report(prefix, "n22_witness")?
+    interop.rvm_bench.prover("${prefix}_n22", 2, outer(policy, air, key, public, n25)?)?
+}
+
+priv fn outer<A: rvm.late.Air>(
+    policy: rvm.Policy, air: A, key: rvm.late.Key, inner: statement.PublicInputs, n25: [u8],
+) -> interop.machine.Sample needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (public, circuit) = rvm.recursion.late.bridge(air, key, inner, .Some(n25))?
+    let f = rvm.recursion.complete(policy, circuit)?
+    interop.machine.Sample { key: rvm.Key { policy, layout: f.layout, program: f.program_digest() }, public, trace: f.trace() }
+}
+
+priv fn first_machine<A: rvm.late.Air + std.Copy + std.Shareable>(
+    name: str, air: A, key: rvm.late.Key, public: statement.PublicInputs,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+    rvm.late.Prover,
+} fails { rvm.RvmError, std.sys.IoError } {
+    let prefix = "bridge_$name"
+    let w = interop.rvm_bench.Watch.new()
+    for _ in 0..if interop.rvm_bench.selected(prefix, ["tables"]) { 3u64 } else { 0 } {
+        w.go()
+        let base = rvm.late.Prover.base(.None)?
+        w.stop()
+        let _ = base.main[0].to_u64().black_box()
+    }
+    w.report(prefix, "tables")?
+    if !interop.rvm_bench.selected(prefix, ["n25_prove", "n25_verify", "n25_bytes"]) { return }
+    let (w, proof): (interop.rvm_bench.Watch, Vec<u8>) = (interop.rvm_bench.Watch.new(), [])
+    if interop.rvm_bench.selected(prefix, ["n25_prove"]) {
+        let rvm.late.BaseTables { fixed, wiring, .. } = rvm.late.Prover.base(.None)?
+        let handle = rvm.late.FixedCommitment.new(air, move fixed, wiring)?
+        defer handle.release()
+        w.go()
+        proof = rvm.late.prove_with_fixed(air, key, public, handle)?
+        w.stop()
+    } else { proof = fixture("$name.n25")? }
+    w.report(prefix, "n25_prove")?
+    let w = interop.rvm_bench.Watch.new()
+    for _ in 0..50u64 {
+        w.go()
+        rvm.late.verify(air, key, public, proof)?
+        w.stop()
+    }
+    w.report(prefix, "n25_verify")?
+    if interop.rvm_bench.selected(prefix, ["n25_bytes"]) { std.sys.Stdio.write_out("${prefix}_n25_bytes ${proof.len()}\n")? }
+}
+
+/// A normalized proof of a leaf.
+struct Leaf { program: transcript.poseidon2.Digest, public: statement.PublicInputs, bytes: Vec<u8> }
+
+fn Leaf.child(l: Leaf) -> rvm.aggregate.Child {
+    rvm.aggregate.Child { program: l.program, public: l.public.clone(), proof: rvm.recursion.ProofReader.new(l.bytes) }
+}
+
+/// The leaves that a file lists, in order: three programs, then the keys of the first proof and of its public values.
+fn children(
+    list: str, proofs: [str],
+) -> Vec<Leaf> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rvm.RvmError } {
+    let (out, words): (Vec<Leaf>, Vec<[u8; 32]>) = ([], [])
+    for part in std.text.split(fixture(list)?.to_str()?, "\"0x")[1..] { words.push(word(std.text.from_hex(part[..64])?)) }
+    for i in 0..proofs.len() {
+        let w = words[5 * i..5 * i + 5]
+        let program_vkey = rvm.registry.chain_vkey([lanes(w[0])?, lanes(w[1])?], w[3])
+        let public = statement.PublicInputs { zkvm_id: .LeanVm, program_vkey, public_values_hash: w[4] }
+        out.push(Leaf { program: lanes(w[2])?, public, bytes: fixture(proofs[i])? })
+    }
+    out
+}
+
+priv fn aggregate<M: rvm.Air + std.Copy + std.Eq + std.Shareable>(
+    prefix: str, key: rvm.Key<M>, build: () -> Result<(statement.PublicInputs, rvm.Trace<M>), rvm.RvmError>,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } {
+    let w = interop.rvm_bench.Watch.new()
+    for _ in 0..if interop.rvm_bench.selected(prefix, ["witness"]) { 3u64 } else { 0 } {
+        w.go()
+        let made = build()?
+        w.stop()
+        let _ = made.1.main[0].to_u64().black_box()
+    }
+    w.report(prefix, "witness")?
+    if !interop.rvm_bench.selected(prefix, ["prove", "verify", "bytes"]) { return }
+    let (public, trace) = build()?
+    interop.rvm_bench.prover_of(prefix, 2, key, public, trace)?
+}

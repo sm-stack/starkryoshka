@@ -1,0 +1,305 @@
+namespace rvm.leanpcs
+
+@timeout(ms: 120_000)
+test "the trusted index root is that of the small circuit" {
+    provide { std.tasks.PoolTasks, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu } {
+        let index = membership.Index.new<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(18, 0)?
+        assert index.verifying_key().root.encode() == INDEX_ROOT
+    }
+}
+
+/// Sizing only. Runs the loops of the verifier without 2^28 words of a client. It records every duplex operation, but the
+/// draws, the leaves and the roots are zero. Every scalar still has its own source. The recorder then replaces the sources
+/// with dense words and expands the paths.
+struct Sizing { inner: leanvm_verifier.Sponge }
+
+const NO_DIGEST: transcript.poseidon2.Digest = transcript.poseidon2.Digest { lanes: [field.Fp.ZERO; 4] }
+
+impl leanvm_verifier.Duplex<transcript.poseidon2.Digest> for Sizing {
+    fn root_bytes() -> u64 { 32 }
+    fn encode(root: transcript.poseidon2.Digest) -> Vec<u8> { root.encode().to_vec() }
+    fn decode(bytes: [u8]) -> Option<transcript.poseidon2.Digest> { leanvm_verifier.Duplex.decode<leanvm_verifier.Sponge>(bytes) }
+    fn outer(root: transcript.poseidon2.Digest) -> Option<transcript.poseidon2.Digest> { .Some(root) }
+    fn leaf(words: [u64]) -> transcript.poseidon2.Digest { NO_DIGEST }
+    fn pair(left: transcript.poseidon2.Digest, right: transcript.poseidon2.Digest) -> transcript.poseidon2.Digest { NO_DIGEST }
+    fn leaves_x8(rows: [u64], width: u64) -> [transcript.poseidon2.Digest; 8] { [NO_DIGEST; 8] }
+    fn pairs_x8(nodes: [transcript.poseidon2.Digest]) -> [transcript.poseidon2.Digest; 8] { [NO_DIGEST; 8] }
+    fn observe(mut s: Sizing, x: leanvm_verifier.E) { leanvm_verifier.Duplex.observe(mut s.inner, x) }
+    fn observe_root(mut s: Sizing, root: transcript.poseidon2.Digest) { leanvm_verifier.Duplex.observe_root(mut s.inner, root) }
+    fn sample(mut s: Sizing) -> leanvm_verifier.E {
+        let _ = leanvm_verifier.Duplex.sample(mut s.inner)
+        leanvm_verifier.E.ZERO
+    }
+    fn absorb_nonce(mut s: Sizing, x: leanvm_verifier.E) -> u64 {
+        let _ = leanvm_verifier.Duplex.absorb_nonce(mut s.inner, x)
+        0
+    }
+    fn fork(s: Sizing) -> Sizing { Sizing { inner: leanvm_verifier.Duplex.fork(s.inner) } }
+    fn events(mut s: Sizing, keep: bool) -> Vec<leanvm_verifier.Event> { leanvm_verifier.Duplex.events(mut s.inner, keep) }
+}
+
+fn sized_openings<
+    H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>
+        + membership.AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>,
+>(
+    vk: membership.VerifyingKey<transcript.poseidon2.Digest>, public: membership.Statement,
+) needs { leanvm_verifier.Trace } fails { leanvm_verifier.VerifierError, membership.Error } {
+    let (stream, proof) = (Vec.filled(2 * 32 + 5 * 24, 0u8), Vec.filled(1 << 16, 0u8))
+    let claims = membership.claims<H, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(vk, public, stream)?
+    for c in claims {
+        let config = leanpcs.schedule<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(c.n())?
+        let seed = Sizing { inner: leanpcs.HashSuite.claim_seed<H>(c)? }
+        let t = leanvm_verifier.Transcript.seeded<Sizing, transcript.poseidon2.Digest>(proof, move seed)
+        leanvm_verifier.verify_config<Sizing, transcript.poseidon2.Digest>(mut t, c.n(), 64, c.value, c.root, config) { x =>
+            try leanvm_verifier.eq_eval(x, c.point)
+        }?
+    }
+}
+
+fn sizing<
+    H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>
+        + membership.AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>,
+>(
+    log_rows: u64, depth: u64,
+) -> rvm.leanvm.Recorded<LeanPcsMembership> fails { rvm.RvmError, leanvm_verifier.VerifierError } {
+    let (vk, public) = (
+        membership.VerifyingKey { root: NO_DIGEST, log_rows, depth }, membership.Statement { msg: [0; 40], piop: [0; 32] })
+    let g = std.sync.Mutex.new(leanvm_verifier.Graph.new(false))
+    let result: Result<(), leanvm_verifier.VerifierError> = provide { leanvm_verifier.Trace.Record(g) } {
+        let done: Option<()> = try sized_openings<H>(vk, public)
+        if done.is_some() { .Ok(()) } else { .Err(.WhirShape) }
+    }
+    recorded<H>(vk, public, leanvm_verifier.Graph.finish(move g, result, true)?)?
+}
+
+/// Rows, nodes of both widths, then rows of hashes, wires, sources and the range table.
+fn measure(e: rvm.leanvm.Execution) -> [u64; 7] needs { std.test.Asserts, std.tasks.Tasks } fails { rvm.RvmError } {
+    let base = e.compile(false)?
+    let (wide, narrow) = (0u64, 0u64)
+    for c in e.w.cells { if c.carries.is_some() { if c.width == 3 { wide += 1 } else { narrow += 1 } } }
+    let (nodes, wires) = (rvm.leanvm.count_of(base, rvm.leanvm.NODE), rvm.leanvm.count_of(base, rvm.leanvm.WIRE))
+    let (sources, range) = (rvm.leanvm.count_of(base, rvm.leanvm.SOURCE), rvm.leanvm.count_of(base, rvm.leanvm.RANGE))
+    assert nodes == 8 * wide + 3 * narrow
+    assert 100 * base.rows <= 85 * e.height
+    [base.rows, wide, narrow, base.rows - nodes - wires - sources - range, wires, sources, range]
+}
+
+fn client() -> Client needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    Client.decode(rvm.leanvm.golden_file("leanpcs.client")?)?
+}
+
+fn execution() -> rvm.leanvm.Recorded<LeanPcsMembership> needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    let c = client()?
+    record<leanpcs.Poseidon2Goldilocks>(c.vk, c.public, c.proof)?
+}
+
+@timeout(ms: 120_000)
+test "the tables of membership keep their sizes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let large = sizing<leanpcs.Poseidon2Goldilocks>(22, 32)?
+        assert measure(large.execution)? == [424_975, 19_306, 15_530, 138_271, 24_298, 53_176, 8192]
+        let light = sizing<leanpcs.Poseidon2Rate4>(22, 32)?
+        assert light.execution.height == 2 * large.execution.height
+        assert measure(light.execution)? == [554_297, 25_432, 21_180, 175_585, 32_643, 70_881, 8192]
+        assert measure(execution()?.execution)? == [358_790, 16_020, 11_667, 117_513, 20_481, 49_443, 8192]
+    }
+}
+
+fn golden() -> rvm.leanvm.Golden needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    rvm.leanvm.golden_key(rvm.leanvm.golden_file("leanpcs.key")?, .LeanVm, rvm.leanvm.digest_of(INDEX_ROOT)?, [0; 32])?
+}
+
+/// The size of the bridge of `air` under a key that only fixes the shape.
+fn bridge_size<A: rvm.late.Air + std.Copy>(
+    air: A, bytecode: transcript.poseidon2.Digest, iv: [u8; 32],
+) -> (u64, u64) needs { std.test.Asserts } fails { rvm.RvmError } {
+    let one = transcript.poseidon2.Digest { lanes: [field.Fp.ONE; 4] }
+    let key = rvm.late.Key { bytecode, iv, fixed: rvm.late.Commitment { root: one, first: field.Fp.ONE } }
+    let public = statement.PublicInputs {
+        zkvm_id: rvm.late.Air.zkvm_id(air), program_vkey: key.vk(air)?, public_values_hash: [0; 32],
+    }
+    let (_, circuit) = rvm.recursion.late.bridge(air, key, public, .None)?
+    let layout = circuit.required_layout(rvm.Policy.BRIDGE_N22.row_log())
+    assert rvm.recursion.complete(rvm.Policy.BRIDGE_N22, circuit)?.layout == layout
+    let size = (layout.used_rows(), layout.memory * rvm.PORTS)
+    assert size.0 <= 65_536 && size.1 <= rvm.MAX_CELLS
+    size
+}
+
+test "the bridges of both rates keep their sizes" {
+    let root = transcript.poseidon2.Digest { lanes: [field.Fp.TWO; 4] }
+    assert bridge_size(LeanPcsMembership { rate: .Rate16 }, root, [0; 32])? == (36_132, 21_584)
+    assert bridge_size(LeanPcsMembership { rate: .Rate4 }, root, [0; 32])? == (47_279, 24_000)
+}
+
+@timeout(ms: 120_000)
+test "the bridge accepts the golden leanPCS proof" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        rvm.leanvm.check_bridge(LeanPcsMembership { rate: .Rate16 }, golden()?, "leanpcs", 36_132, 21_584)?
+    }
+}
+
+fn is_statement_error(e: rvm.leanvm.Execution) -> bool needs { std.tasks.Tasks } { (try e.compile(false)) is .Err(.Statement) }
+
+@timeout(ms: 120_000)
+test "malformed recordings are rejected" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let e = execution()?.execution
+        e.w.paths[0].zeros = 1
+        assert is_statement_error(e)
+        e.w.paths[0].zeros = 0
+        // One query more than there are paths.
+        e.w.queries.push(e.w.queries[0])
+        assert is_statement_error(e)
+        let _ = e.w.queries.try_pop()
+        e.w.queries[0].offset += 1
+        assert is_statement_error(e)
+        e.w.queries[0].offset -= 1
+        let public = 0u64
+        for i in 0..e.w.cells.len() {
+            if e.w.cells[i].input != .Some(.Public) { continue }
+            public += 1
+            if public > 3 { e.w.cells[i].input = .Some(.Deferred) }
+        }
+        assert public > 3
+        assert is_statement_error(e)
+    }
+}
+
+@timeout(ms: 120_000)
+test "recordings of another shape than that of the openings are refused" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let e = execution()?.execution
+        rvm.leanvm.check_shapes(e)
+        assert rvm.leanvm.is_refused(e, { mut w => { let _ = w.paths[0].siblings.try_pop() } })
+        assert rvm.leanvm.is_refused(e, { mut w => { let _ = w.paths[0].words.try_pop() } })
+        assert rvm.leanvm.is_refused(e, { mut w => w.queries[0].bits -= 1 })
+        // A query has to come from a challenge, and its index has one word.
+        let scalar = std.slice.find_index(e.w.cells, { c => c.input == .Some(leanvm_verifier.Input.Scalar) && c.width == 3 })
+        let .Some(other) = scalar else { fail rvm.RvmError.Statement }
+        assert rvm.leanvm.is_refused(e, { mut w => w.queries[0].sample = other })
+        let query = rvm.leanvm.first_of(e.w, .Query)
+        assert rvm.leanvm.is_refused(e, { mut w => w.cells[query].width = 2 })
+        // The last word of the first row.
+        let last = rvm.leanvm.Inputs.of(e.w, .Leaf).ids[e.w.paths[0].words.len() - 1]
+        assert rvm.leanvm.is_refused(e, { mut w => w.cells[last].width = 2 })
+        // A tagged start too many, and one that never comes.
+        let end = e.w.messages.len()
+        assert rvm.leanvm.is_refused(e, { mut w => w.tags.push(leanvm_verifier.Tag { at: end, domain: 0, header: 0 }) })
+        assert rvm.leanvm.is_refused(e, { mut w => w.tags[3].at = end })
+        // A grind too few and one too many.
+        let .Some(ground) = std.slice.find_index(e.w.messages, { m => m is .Nonce(_) }) else { fail rvm.RvmError.Statement }
+        assert rvm.leanvm.is_refused(e, { mut w => w.messages[ground] = .Duplex([]) })
+        assert rvm.leanvm.is_refused(e, { mut w => w.messages.push(.Nonce(other)) })
+    }
+}
+
+test "malformed client files are rejected" {
+    provide { std.sys.Host } {
+        let bytes = rvm.leanvm.golden_file("leanpcs.client")?
+        let first = 72 + 2 * 32 + 5 * 24
+        assert (try Client.decode(bytes)) is .Ok(_)
+        for cut in [0u64, 31, first - 1, first, first + 3, first + 4, bytes.len() - 1] {
+            assert (try Client.decode(bytes[..cut])) is .Err(.Encoding)
+        }
+        let longer = bytes.clone()
+        longer.push(0)
+        assert (try Client.decode(longer)) is .Err(.Encoding)
+        // Another index, which a client must not choose.
+        bytes[0] ^= 1
+        assert (try Client.decode(bytes)) is .Err(.Statement)
+    }
+}
+
+fn is_opening(claim: leanpcs.PcsClaim<transcript.poseidon2.Digest>, proof: [u8]) -> bool {
+    provide { leanvm_verifier.Trace.Off } {
+        (try leanpcs.verify<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(claim, proof)) is .Ok(_)
+    }
+}
+
+fn is_client(c: Client) -> bool { (try record<leanpcs.Poseidon2Goldilocks>(c.vk, c.public, c.proof)) is .Ok(_) }
+
+@timeout(ms: 120_000)
+test "changed clients are rejected" {
+    provide { std.sys.Host, leanvm_verifier.Trace.Off } {
+        let c = client()?
+        assert is_client(c)
+        let claims = membership.claims<
+            leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest,
+        >(c.vk, c.public, c.proof.stream)?
+        assert claims.len() == 3
+        for i in 0..3u64 {
+            let (claim, proof) = (claims[i].clone(), c.proof.openings[i].clone())
+            assert is_opening(claim, proof)
+            claim.value = claim.value.add(leanvm_verifier.E.ONE)
+            assert !is_opening(claim, proof)
+            claim.value = claims[i].value
+            claim.point[0] = claim.point[0].add(leanvm_verifier.E.ONE)
+            assert !is_opening(claim, proof)
+            claim.point[0] = claims[i].point[0]
+            claim.root.lanes[0] = claim.root.lanes[0].add(field.Fp.ONE)
+            assert !is_opening(claim, proof)
+        }
+        c.vk.root.lanes[0] = c.vk.root.lanes[0].add(field.Fp.ONE)
+        assert !is_client(c)
+        c.vk.root.lanes[0] = c.vk.root.lanes[0].sub(field.Fp.ONE)
+        for i in [0u64, 32, 64, 88, 112, 136, 160] {
+            c.proof.stream[i] ^= 1
+            assert !is_client(c)
+            c.proof.stream[i] ^= 1
+        }
+        for i in [0u64, 31, 39] {
+            c.public.msg[i] ^= 1
+            assert !is_client(c)
+            c.public.msg[i] ^= 1
+        }
+        assert is_client(c)
+    }
+}
+
+@timeout(ms: 120_000)
+test "synthetic inputs do not change the wiring of membership" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let base = execution()?.execution.compile(false)?
+        let c = client()?
+        let synthetic = record_as<leanpcs.Poseidon2Goldilocks>(c.vk, c.public, c.proof, true)?.execution.compile(false)?
+        assert synthetic.fixed == base.fixed && synthetic.wiring == base.wiring && synthetic.main != base.main
+    }
+}
+
+@timeout(ms: 1_800_000)
+@tag("slow")
+test "the golden leanPCS proof is reproduced" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let made = execution()?
+        rvm.leanvm.check_golden(made.air, made.execution, golden()?, rvm.leanvm.golden_file("leanpcs.n25")?)?
+    }
+}
+
+// Changes every claim, stream scalar and public source in the committed tables, past the checks of the host.
+@timeout(ms: 120_000)
+test "the membership relation binds every source" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let e = execution()?.execution
+        let t = rvm.leanvm.tables_of(e)?
+        assert rvm.leanvm.first_failure(t.views(), t.relation).is_none()
+        let (r, checked) = (0u64, 0u64)
+        for cell in e.w.cells {
+            if cell.carries.is_some() { break }
+            if cell.input is .Some(kind) && (kind == .Claim || kind == .Scalar || kind == .Public) {
+                t.check_bit(r, 0)
+                checked += 1
+            }
+            r += cell.width
+        }
+        assert checked > 100
+        t.check_bit(t.row_of(rvm.leanvm.CANON), 0)
+        t.check_bit(t.row_of(rvm.leanvm.WORK), 0)
+        let open = t.open(t.row_of(rvm.leanvm.PUBLIC))
+        assert t.holds(open)
+        t.relation.public[5] = t.relation.public[5].add(field.Ef.ONE)
+        assert !t.holds(open)
+    }
+}

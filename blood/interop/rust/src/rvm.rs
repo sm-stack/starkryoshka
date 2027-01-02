@@ -27,28 +27,28 @@ use starkryoshka_rvm::{
 };
 use starkryoshka_transcript::poseidon2::{self, Digest};
 
-fn words(values: impl IntoIterator<Item = u64>) -> Vec<u8> {
+pub fn words(values: impl IntoIterator<Item = u64>) -> Vec<u8> {
     values.into_iter().flat_map(u64::to_be_bytes).collect()
 }
-fn sizes(l: &Layout) -> Vec<u8> {
+pub fn sizes(l: &Layout) -> Vec<u8> {
     words(l.sizes().map(|x| x as u64))
 }
-fn digests(list: &[Digest]) -> Vec<u8> {
+pub fn digests(list: &[Digest]) -> Vec<u8> {
     list.iter().flat_map(|&d| poseidon2::encode(d)).collect()
 }
-fn lanes(rng: &mut Rng) -> Digest {
+pub fn lanes(rng: &mut Rng) -> Digest {
     core::array::from_fn(|_| rng.fp())
 }
-fn cubics<const N: usize>(rng: &mut Rng) -> [Ef; N] {
+pub fn cubics<const N: usize>(rng: &mut Rng) -> [Ef; N] {
     core::array::from_fn(|_| rng.ef())
 }
-fn statement_bytes(public: &PublicInputs) -> Vec<u8> {
+pub fn statement_bytes(public: &PublicInputs) -> Vec<u8> {
     let mut out = vec![public.zkvm_id as u8];
     out.extend(public.program_vkey);
     out.extend(public.public_values_hash);
     out
 }
-fn late_bytes(key: &late::Key) -> Vec<u8> {
+pub fn late_bytes(key: &late::Key) -> Vec<u8> {
     let mut out = digests(&[key.bytecode]);
     out.extend(key.iv);
     out.extend(digests(&[key.fixed.0]));
@@ -470,6 +470,8 @@ fn policy_of(name: &str) -> Option<fn(usize) -> Policy> {
         "adapter" => |_| Policy::BRIDGE_N22,
         "shrink" => |_| Policy::SHRINK_N20,
         "core" => |_| Policy::CORE_SHRINK_N19,
+        "agg_bridge" => |_| Policy::AGG_BRIDGE_N22,
+        "agg_shrink" => |_| Policy::AGG_SHRINK_N20,
         _ => return None,
     })
 }
@@ -480,7 +482,7 @@ fn counter_key() -> Key<Counter> {
         program: Counter::PROGRAM,
     }
 }
-fn generic_record(name: &str, key: &Key, public: &PublicInputs, bytes: &[u8]) {
+pub fn generic_record(name: &str, key: &Key, public: &PublicInputs, bytes: &[u8]) {
     let fields = [
         statement_bytes(public),
         digests(&[key.program]),
@@ -543,7 +545,7 @@ fn chain(rng: &mut Rng) {
     }
 }
 
-fn read_statement(bytes: &[u8]) -> Option<PublicInputs> {
+pub fn read_statement(bytes: &[u8]) -> Option<PublicInputs> {
     let bytes: &[u8; 65] = bytes.try_into().ok()?;
     let ids = [
         ZkVmId::Zisk,
@@ -567,16 +569,17 @@ fn read_layout(bytes: &[u8]) -> Option<Layout> {
     rest.is_empty()
         .then(|| machine::layout(sizes.map(u64::from_be_bytes)))
 }
-fn read_late(shape: &[u8], key: &[u8]) -> Option<(Late, late::Key)> {
+pub fn read_late_key(key: &[u8]) -> Option<late::Key> {
     let key: &[u8; 104] = key.try_into().ok()?;
     let first = Fp::from_be_bytes(key[96..].try_into().ok()?)?;
-    let air = Late(shape.try_into().ok()?, SMALL);
-    let key = late::Key {
+    Some(late::Key {
         bytecode: read_digest(&key[..32])?,
         iv: key[32..64].try_into().ok()?,
         fixed: (read_digest(&key[64..96])?, first),
-    };
-    Some((air, key))
+    })
+}
+fn read_late(shape: &[u8], key: &[u8]) -> Option<(Late, late::Key)> {
+    Some((Late(shape.try_into().ok()?, SMALL), read_late_key(key)?))
 }
 
 /// Whether a record of this module holds. `None` for a malformed one.

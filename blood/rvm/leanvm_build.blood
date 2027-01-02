@@ -1,0 +1,455 @@
+/// Compile a recorded verification to the fixed and main columns. Routing follows from the positions of the sources, never
+/// from values.
+namespace rvm.leanvm
+
+/// A value on the first lookup bus. The address is the emitting row and slot plus one, and zero is reserved for the range of
+/// the carries.
+@derive(Copy)
+struct Port { address: u64, value: field.Fp }
+
+const Port.ZERO: Port = Port { address: 0, value: field.Fp.ZERO }
+
+fn Port.byte(p: Port) -> u8 { (p.value.to_u64() & 0xff).to_u8() }
+
+struct Builder {
+    height: u64
+    /// Empty when a registered copy takes its place.
+    fixed: Vec<field.Fp>
+    wiring: rvm.late.Wiring
+    main: Vec<field.Fp>
+    next: u64
+    /// A wired zero.
+    zero: Port
+    /// Uses of each value of the range table.
+    counts: Vec<u64>
+}
+
+/// Digits of pi.
+const KEYS: [u64; 2] = [0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7345]
+
+/// Fold a full 128-bit product into each lane.
+@inline
+fn mix(mut w: rvm.late.Wiring, slot: u64, value: u64) {
+    let (a, b) = (w.lanes[0], w.lanes[1])
+    w.lanes[0] = folded(a ^ slot, value ^ KEYS[0]).wrapping_add(a.rotate_left(29))
+    w.lanes[1] = folded(b ^ value, slot ^ KEYS[1]).wrapping_add(b.rotate_left(31))
+}
+
+@inline(always)
+fn folded(a: u64, b: u64) -> u64 {
+    let p = a.mul_wide(b)
+    p.lo ^ p.hi
+}
+
+@inline(always)
+fn bit(x: u64, i: u64) -> field.Fp { field.Fp.from_u64((x >> i) & 1) }
+
+/// Emit both tables, or main alone. Without the fixed columns, only their fingerprint remains.
+fn Builder.new(height: u64, main_only: bool) -> Builder {
+    Builder {
+        height, fixed: Vec.filled(if main_only { 0 } else { rvm.COLS * height }, field.Fp.ZERO),
+        wiring: rvm.late.Wiring { lanes: KEYS, rows: 0 }, main: Vec.filled(rvm.COLS * height, field.Fp.ZERO), next: 0,
+        zero: Port.ZERO, counts: Vec.filled(leanvm_verifier.RANGE, 0u64),
+    }
+}
+
+/// Rows emitted so far.
+fn Builder.rows(b: Builder) -> u64 { b.next }
+
+/// Start a row with this selector.
+fn Builder.row(mut b: Builder, op: u64) -> u64 {
+    let row = b.next
+    assert row < b.height
+    b.next += 1
+    b.flag(row, op)
+    row
+}
+
+@inline
+fn Builder.fix(mut b: Builder, row: u64, col: u64, value: field.Fp) {
+    let at = col * b.height + row
+    mix(mut b.wiring, at, value.to_u64())
+    if b.fixed.len() != 0 { b.fixed[at] = value }
+}
+
+fn Builder.flag(mut b: Builder, row: u64, col: u64) { b.fix(row, col, field.Fp.ONE) }
+
+@inline
+fn Builder.set(mut b: Builder, row: u64, col: u64, v: field.Fp) { b.main[col * b.height + row] = v }
+
+fn Builder.bits(mut b: Builder, row: u64, col: u64, value: u8) {
+    for i in 0..8u64 { b.set(row, col + i, bit(value.to_u64(), i)) }
+}
+
+fn Builder.write(mut b: Builder, row: u64, col: u64, value: field.Fp) -> Port {
+    let address = 16 * row + col + 1
+    b.fix(row, col, field.Fp.from_u64(address))
+    Port { address, value }
+}
+
+fn Builder.read(mut b: Builder, row: u64, col: u64, p: Port) {
+    // The address and slot also determine the flag and the use count.
+    b.fix(row, col, field.Fp.from_u64(p.address))
+    if b.fixed.len() != 0 {
+        let source = p.address - 1
+        let uses = (16 + source % 16) * b.height + source / 16
+        b.fixed[uses] = b.fixed[uses].sub(field.Fp.ONE)
+        b.fixed[(16 + col) * b.height + row] = field.Fp.ONE
+    }
+}
+
+fn Builder.get(mut b: Builder, row: u64, col: u64, p: Port) {
+    b.read(row, col, p)
+    b.set(row, col, p.value)
+}
+
+fn Builder.put(mut b: Builder, row: u64, col: u64, v: field.Fp) -> Port {
+    b.set(row, col, v)
+    b.write(row, col, v)
+}
+
+fn Builder.take_byte(mut b: Builder, row: u64, col: u64, p: Port) {
+    b.read(row, col, p)
+    b.bits(row, 8 * col, p.byte())
+}
+
+fn Builder.give_byte(mut b: Builder, row: u64, col: u64, x: u8) -> Port {
+    b.bits(row, 8 * col, x)
+    b.write(row, col, field.Fp.from_u64(x.to_u64()))
+}
+
+fn Builder.constants(mut b: Builder, values: [field.Fp]) -> Vec<Port> {
+    let (out, row) = (Vec.with_capacity<Port>(values.len()), 0u64)
+    for i in 0..values.len() {
+        if i % 8 == 0 { row = b.row(FIXED) }
+        b.fix(row, 32 + i % 8, values[i])
+        out.push(b.put(row, i % 8, values[i]))
+    }
+    out
+}
+
+fn Builder.constant(mut b: Builder, x: u64) -> Port { b.constants([field.Fp.from_u64(x)])[0] }
+
+/// Constant bytes.
+fn Builder.literal(mut b: Builder, bytes: [u8]) -> Vec<Port> {
+    let values = Vec.with_capacity<field.Fp>(bytes.len())
+    for x in bytes { values.push(field.Fp.from_u64(x.to_u64())) }
+    b.constants(values)
+}
+
+/// The eight bytes of a constant word, the lowest first.
+fn Builder.literal_word(mut b: Builder, x: u64) -> Vec<Port> {
+    let bytes: [u8; 8] = [0; 8]
+    for i in 0..8u64 { bytes[i] = ((x >> (8 * i)) & 0xff).to_u8() }
+    b.literal(bytes)
+}
+
+/// Bytes that the prover chooses.
+fn Builder.private(mut b: Builder, bytes: [u8]) -> Vec<Port> {
+    let (out, row) = (Vec.with_capacity<Port>(bytes.len()), 0u64)
+    for i in 0..bytes.len() {
+        if i % 8 == 0 { row = b.row(BITS) }
+        out.push(b.give_byte(row, i % 8, bytes[i]))
+    }
+    out
+}
+
+/// Constrain equal values, four in a row.
+fn Builder.same(mut b: Builder, x: [Port], y: [Port]) {
+    assert x.len() == y.len()
+    let (row, zero) = (0u64, b.zero)
+    for i in 0..x.len() {
+        if i % 4 == 0 { row = b.row(ADD) }
+        b.get(row, i % 4, x[i])
+        b.get(row, i % 4 + 4, zero)
+        b.get(row, i % 4 + 8, y[i])
+    }
+}
+
+/// Constrain zeros.
+fn Builder.vanish(mut b: Builder, x: [Port]) {
+    let zeros = Vec.filled(x.len(), b.zero)
+    b.same(x, zeros)
+}
+
+/// A chunk of 24 bits of a node: its row, its cell and the first bit.
+@derive(Copy)
+struct Chunk { row: u64, cell: u64, start: u64 }
+
+/// One or more rows for each cell, in order. Gives the bytes of every source, and nothing for a node.
+fn Builder.sources(mut b: Builder, w: leanvm_verifier.Witness) -> Vec<Vec<Port>> needs { std.tasks.Tasks } {
+    let (fan, uses) = (Vec.filled(w.cells.len(), 0u64), Vec.with_capacity<u64>(w.cells.len()))
+    for c in w.cells { uses.push(c.uses) }
+    for wire in w.wires { fan[wire.output] += 1 }
+    for (x, y) in w.checks {
+        uses[x] += 1
+        uses[y] += 1
+    }
+    let (sources, chunks) = (Vec.with_capacity<Vec<Port>>(w.cells.len()), Vec.with_capacity<Chunk>(8 * w.cells.len()))
+    for id in 0..w.cells.len() {
+        let (start, bytes): (u64, Vec<Port>) = (b.next, [])
+        let width = w.cells[id].width
+        if w.cells[id].carries.is_some() {
+            for j in 0..(64 * width + 23) / 24 {
+                let row = b.row(NODE)
+                b.flag(row, 32 + j)
+                chunks.push(Chunk { row, cell: id, start: 24 * j })
+            }
+        } else {
+            bytes.reserve(8 * width)
+            for j in 0..width {
+                let row = b.row(SOURCE)
+                b.flag(row, BITS)
+                b.flag(row, 32 + j)
+                let word = w.cells[id].word[j]
+                for i in 0..8u64 { bytes.push(b.give_byte(row, i, ((word >> (8 * i)) & 0xff).to_u8())) }
+            }
+        }
+        sources.push(move bytes)
+        let end = b.next - 1
+        b.flag(start, START)
+        b.flag(end, END)
+        b.fix(end, 12, field.Fp.from_u64(id + 1))
+        b.fix(end, 13, field.Fp.from_u64(uses[id]))
+        b.fix(end, 14, field.Fp.from_u64(fan[id]))
+    }
+    b.nodes(w, chunks)
+    b.flag(0, FIRST)
+    for i in 0..b.next - 1 { b.flag(i, ADVANCE) }
+    sources
+}
+
+/// The biased carry of bit `i` of a cell.
+@inline(always)
+fn carry_at(c: leanvm_verifier.Cell, i: u64) -> u64 {
+    let carry = if c.carries is .Some(all) { if i < all.len() { all[i].to_i64() } else { 0 } } else { 0 }
+    (carry + BIAS.to_i64()).to_u64()
+}
+
+/// Bits and carries of the arithmetic nodes, most of all rows. Rows are contiguous within a column, so fill the columns one
+/// by one.
+fn Builder.nodes(mut b: Builder, w: leanvm_verifier.Witness, chunks: [Chunk]) needs { std.tasks.Tasks } {
+    let cells = w.cells[..]
+    std.tasks.par_for_chunks_mut(mut b.main[..48 * b.height], b.height) { k, mut column =>
+        for c in chunks {
+            let i = c.start + k % 24
+            column[c.row] = if k < 24 { bit(cells[c.cell].word[i / 64], i % 64) } else { field.Fp.from_u64(carry_at(cells[c.cell], i)) }
+        }
+    }
+    let partial = Vec.filled(24 * leanvm_verifier.RANGE, 0u64)
+    std.tasks.par_for_chunks_mut(mut partial, leanvm_verifier.RANGE) { k, mut counts =>
+        for c in chunks { counts[carry_at(cells[c.cell], c.start + k)] += 1 }
+    }
+    for i in 0..partial.len() { b.counts[i % leanvm_verifier.RANGE] += partial[i] }
+}
+
+/// The wires, the checks and the range table.
+fn Builder.edges(mut b: Builder, w: leanvm_verifier.Witness) {
+    let row = 0u64
+    for i in 0..w.wires.len() {
+        let (edge, j) = (w.wires[i], i % 4)
+        if j == 0 { row = b.row(WIRE) }
+        b.flag(row, 32 + j)
+        b.end_of(row, 3 * j, edge.left + 1)
+        if edge.right is .Some(id) { b.end_of(row, 3 * j + 1, id + 1) }
+        b.end_of(row, 3 * j + 2, edge.output + 1 + WEIGHT)
+    }
+    for i in 0..w.checks.len() {
+        let ((x, y), j) = (w.checks[i], i % 4)
+        if j == 0 { row = b.row(WIRE) }
+        b.flag(row, 36 + j)
+        b.end_of(row, 3 * j, x + 1)
+        b.end_of(row, 3 * j + 1, y + 1)
+    }
+    for i in 0..leanvm_verifier.RANGE {
+        let r = b.row(RANGE)
+        b.fix(r, 32, field.Fp.from_u64(i))
+        b.set(r, 0, field.Fp.from_u64(b.counts[i]))
+    }
+}
+
+/// A port of a wire that reads `address` of the second bus.
+fn Builder.end_of(mut b: Builder, row: u64, port: u64, address: u64) {
+    b.fix(row, port, field.Fp.from_u64(address))
+    b.flag(row, 16 + port)
+}
+
+fn Builder.poseidon(mut b: Builder, input: [Port; 16]) -> [Port; 16] {
+    let start = b.row(P2)
+    b.row(P2 + 1)
+    b.row(P2 + 2)
+    let values: [field.Fp; 16] = [field.Fp.ZERO; 16]
+    for i in 0..16u64 {
+        b.read(start, i, input[i])
+        values[i] = input[i].value
+    }
+    let t = transcript.poseidon2.Poseidon2.trace(values)
+    let rows: [field.Fp; 192] = [field.Fp.ZERO; 192]
+    rvm.lay_out(mut rows[..], values, t.states, t.partial)
+    for r in 0..3u64 { for c in 0..rvm.COLS { b.set(start + r, c, rows[rvm.COLS * r + c]) } }
+    let out = [Port.ZERO; 16]
+    for i in 0..16u64 { out[i] = b.write(start + 2, i, t.states[7][i]) }
+    out
+}
+
+/// The first four lanes of the output plus those of the input.
+fn Builder.feed(mut b: Builder, input: [Port; 16], output: [Port; 16]) -> [Port; 4] {
+    let (row, out) = (b.row(ADD), [Port.ZERO; 4])
+    for i in 0..4u64 {
+        b.get(row, i, input[i])
+        b.get(row, 4 + i, output[i])
+        out[i] = b.put(row, 8 + i, input[i].value.add(output[i].value))
+    }
+    out
+}
+
+/// Lanes of six bytes each, two in a row. Zeros complete the last lane.
+fn Builder.pack(mut b: Builder, bytes: [Port]) -> Vec<Port> {
+    let (out, row, zero) = (Vec.with_capacity<Port>((bytes.len() + 5) / 6), 0u64, b.zero)
+    for i in 0..(bytes.len() + 5) / 6 {
+        if i % 2 == 0 { row = b.row(PACK) }
+        let (at, word) = (7 * (i % 2), 0u64)
+        for j in 0..6u64 {
+            let p = if 6 * i + j < bytes.len() { bytes[6 * i + j] } else { zero }
+            b.get(row, at + j, p)
+            word |= p.byte().to_u64() << (8 * j)
+        }
+        out.push(b.put(row, at + 6, field.Fp.from_u64(word)))
+    }
+    out
+}
+
+/// What a canonical word is checked for besides its range.
+@derive(Copy, Eq)
+enum Canonical { Plain, Draw, Work }
+
+/// The bytes of a word, the lowest first, and the word. Gives `input` back if there is one.
+fn Builder.canonical(mut b: Builder, value: field.Fp, input: Option<Port>, kind: Canonical) -> (Port, [Port; 8]) {
+    let row = b.row(BITS)
+    b.flag(row, CANON)
+    if kind == .Draw { b.flag(row, 32) }
+    if kind == .Work { b.flag(row, WORK) }
+    let (bytes, word) = ([Port.ZERO; 8], value.to_u64())
+    for i in 0..8u64 { bytes[i] = b.give_byte(row, i, ((word >> (8 * i)) & 0xff).to_u8()) }
+    if input is .Some(p) {
+        b.read(row, 8, p)
+        return (p, bytes)
+    }
+    (b.write(row, 8, value), bytes)
+}
+
+/// Columns, their row count and the fingerprint of the fixed ones.
+fn Builder.finish(move b: Builder) -> rvm.late.BaseTables {
+    let Builder { fixed, main, next, wiring, .. } = move b
+    wiring.rows = next
+    rvm.late.BaseTables { fixed: move fixed, main: move main, rows: next, wiring: .Some(wiring) }
+}
+
+/// What the program of a relation needs besides the recorded verification.
+enum App {
+    /// The public claims of an aggregate.
+    LeanVm(leanvm_verifier.AggregateClaims)
+    LeanPcs(rvm.leanpcs.Program)
+    GkrKeccak(rvm.gkr_keccak.Direct)
+    Blueprint(rvm.gkr_keccak.Indexed)
+}
+
+/// The complete arithmetic graph and ordered hash operations of one execution of a binary verifier.
+pub struct Execution {
+    w: leanvm_verifier.Witness
+    app: App
+    /// Commitment to what runs, and its identity. Both go to [[rvm.late.Key]].
+    bytecode: transcript.poseidon2.Digest
+    iv: [u8; 32]
+    height: u64
+    /// Public statement digest.
+    pub pvh: [u8; 32]
+}
+
+/// A recorded verification and the relation that it satisfies.
+pub struct Recorded<A> { pub air: A, pub execution: Execution }
+
+/// The registered key with this commitment to the wiring.
+pub fn Execution.key(e: Execution, fixed: rvm.late.Commitment) -> rvm.late.Key {
+    rvm.late.Key { bytecode: e.bytecode, iv: e.iv, fixed }
+}
+
+/// Parse an aggregate and generate the leanVM witness. Rejects an inadmissible shape and a failed verification.
+pub fn Execution.new(
+    proof: [u8], claims: leanvm_verifier.AggregateClaims, iv: [u8; 32], root: transcript.poseidon2.Digest, opening: [u8],
+) -> Execution fails { rvm.RvmError } {
+    let w = leanvm_verifier.generate(proof, claims, iv, root, opening, false) catch { _ => fail .Relation }
+    Execution.of_witness(proof, claims, iv, root, move w)?
+}
+
+/// An execution and the guest opening that it covers.
+pub struct Opened { pub execution: Execution, pub opening: Vec<u8> }
+
+/// Record the reduction and prove the guest opening in the same pass. Rejects invalid witnesses and failed openings.
+pub fn Execution.with_guest(
+    proof: [u8], claims: leanvm_verifier.AggregateClaims, guest: leanvm_verifier.Guest,
+) -> Opened needs {
+    std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError } {
+    let made = leanvm_verifier.generate_opening(proof, claims, guest) catch { _ => fail .Relation }
+    let leanvm_verifier.Generated { witness, opening } = move made
+    Opened { execution: Execution.of_witness(proof, claims, guest.iv(), guest.root(), move witness)?, opening: move opening }
+}
+
+priv fn Execution.of_witness(
+    proof: [u8], claims: leanvm_verifier.AggregateClaims, iv: [u8; 32], root: transcript.poseidon2.Digest,
+    move w: leanvm_verifier.Witness,
+) -> Execution fails { rvm.RvmError } {
+    let .Some(parsed) = leanvm_verifier.AggregateProof.from_bytes(proof, leanvm_verifier.GUEST_VARIABLES) else { fail .Encoding }
+    let pvh = provide { leanvm_verifier.Trace.Off } { leanvm_verifier.statement_digest(iv, claims, parsed.deferred) }
+    Execution { w: move w, app: .LeanVm(claims.clone()), bytecode: root, iv, height: HEIGHT, pvh }
+}
+
+/// Rows of a table whose commitment has this schedule.
+fn height_of(s: whir.WhirParams) -> u64 { 1u64 << (s.log_degree - 6) }
+
+/// Rows of an n25 table.
+const HEIGHT: u64 = 1 << 19
+
+/// Emit the tables. With `main_only`, the fixed one is empty.
+fn Execution.compile(e: Execution, main_only: bool) -> rvm.late.BaseTables needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let b = Builder.new(e.height, main_only)
+    match e.app {
+        .LeanVm(claims) => emit(mut b, e, claims)?
+        .LeanPcs(app) => rvm.leanpcs.emit(mut b, e, app)?
+        .GkrKeccak(app) => rvm.gkr_keccak.emit(mut b, e, app)?
+        .Blueprint(app) => rvm.gkr_keccak.emit_indexed(mut b, e, app)?
+    }
+    b.finish()
+}
+
+/// The program of leanVM.
+fn emit(
+    mut b: Builder, e: Execution, claims: leanvm_verifier.AggregateClaims,
+) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let sources = b.sources(e.w)
+    b.edges(e.w)
+    b.zero = b.constant(0)
+    let scalars = 0u64
+    for id in 0..sources.len() {
+        let (input, word) = (e.w.cells[id].input, e.w.cells[id].word)
+        if input == .Some(.Scalar) {
+            // The proof has to announce the admitted shape.
+            scalars += 1
+            if scalars > leanvm_verifier.ANNOUNCED.len() { continue }
+            word = [leanvm_verifier.ANNOUNCED[scalars - 1], 0, 0]
+        } else if input.is_some() {
+            continue
+        }
+        b.fixed_cell(word, sources[id])
+    }
+    b.hashes(e, claims, sources)?
+}
+
+/// Bind the bytes of a source to a constant. A node has no bytes.
+fn Builder.fixed_cell(mut b: Builder, word: [u64; 3], bytes: [Port]) {
+    for i in 0..bytes.len() / 8 {
+        let constant = b.literal_word(word[i])
+        b.same(bytes[8 * i..8 * i + 8], constant)
+    }
+}

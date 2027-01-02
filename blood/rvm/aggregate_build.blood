@@ -1,0 +1,209 @@
+/// The aggregate as a program: a verifier for each child and the batch commitment.
+namespace rvm.aggregate
+
+/// A normalized proof to aggregate.
+pub struct Child {
+    /// Program digest.
+    pub program: transcript.poseidon2.Digest
+    /// Statement.
+    pub public: statement.PublicInputs
+    /// Proof, which the native verifier accepts for [[Child.key]].
+    pub proof: rvm.recursion.ProofReader
+}
+
+/// Placeholder that determines the program of the aggregate.
+pub fn Child.blank() -> Child {
+    Child {
+        program: transcript.poseidon2.Digest.ZERO,
+        public: statement.PublicInputs { zkvm_id: .LeanVm, program_vkey: [0; 32], public_values_hash: [0; 32] },
+        proof: rvm.recursion.ProofReader.blank(),
+    }
+}
+
+/// Key that the child is proved for. Only the program varies.
+pub fn Child.key(program: transcript.poseidon2.Digest) -> rvm.Key<rvm.Layout> {
+    rvm.Key { policy: rvm.Policy.AGG_SHRINK_N20, layout: rvm.Layout.SHRINK_N20, program }
+}
+
+/// A complete aggregate with its witness.
+pub struct Machine<M> {
+    priv finished: rvm.Finished
+    priv air: M
+}
+
+/// The machine of the policy and its restarts.
+fn finish(policy: rvm.Policy, move circuit: rvm.Circuit, count: u64) -> (rvm.Finished, Vec<u64>) fails { rvm.RvmError } {
+    let .Some((f, restarts)) = circuit.finish_restarted(policy.row_log(), count) else { fail .Statement }
+    if f.layout.row_log != policy.row_log() { fail .Statement }
+    (f, restarts)
+}
+
+fn Machine.two(policy: rvm.Policy, move circuit: rvm.Circuit) -> Machine<Aggregate> fails { rvm.RvmError } {
+    let (finished, at) = finish(policy, move circuit, 1)?
+    let air = Aggregate { layout: finished.layout, restart: at[0] }
+    Machine { finished, air }
+}
+
+fn Machine.four(policy: rvm.Policy, move circuit: rvm.Circuit) -> Machine<Aggregate4> fails { rvm.RvmError } {
+    let (finished, at) = finish(policy, move circuit, 3)?
+    let air = Aggregate4 { layout: finished.layout, restarts: [at[0], at[1], at[2]] }
+    Machine { finished, air }
+}
+
+fn Machine.key<M: std.Copy>(m: Machine<M>, policy: rvm.Policy) -> rvm.Key<M> {
+    rvm.Key { policy, layout: m.air, program: m.finished.program_digest() }
+}
+
+/// The first committed table, to be proved for [[Aggregate.KEY]] or [[Aggregate4.KEY]].
+pub fn Machine.trace<M: std.Copy>(m: Machine<M>) -> rvm.Trace<M> needs { std.tasks.Tasks } {
+    let t = m.finished.trace()
+    rvm.Trace { main: t.main, layout: m.air, program: t.program }
+}
+
+/// Commitment cells of one verified child.
+///
+/// The verifier absorbs its statement as extension elements. Each packed word must be in the base field, otherwise one cell
+/// could hold several triples. `Checks` leaves the statement to its caller.
+fn leaf(mut c: rvm.Circuit, child: rvm.recursion.Statement) -> [rvm.Var; 3] {
+    let step: [rvm.Var; 8] = [rvm.Var.ZERO; 8]
+    for i in 0..4u64 {
+        step[i] = child.program[i]
+        step[4 + i] = child.public[1 + i]
+    }
+    for word in step { c.base_element(word) }
+    for word in child.public[5..] { c.base_element(word) }
+    let key = c.compress(step)
+    // The chip binds only the first limb of the second digest cell.
+    c.base_element(key.at(1))
+    let zkvm = child.public[0]
+    c.short(zkvm)
+    // An aggregate is not a child, so the depth is one.
+    let nested = aggregate_id(mut c)
+    let other = c.sub(zkvm, nested)
+    c.reciprocal(other)
+
+    let (u, u2) = (c.constant(rvm.U), c.constant(rvm.U2))
+    let hash = child.public[5..]
+    let middle = c.dot([(u, zkvm), (u2, hash[0])], key.at(1))
+    let last = c.dot([(u, hash[2]), (u2, hash[3])], hash[1])
+    [key, middle, last]
+}
+
+fn aggregate_id(mut c: rvm.Circuit) -> rvm.Var { c.base(field.Fp.from_u64(statement.ZkVmId.Aggregate.to_u8().to_u64())) }
+
+/// Compress the next pair of leaves into the running commitment.
+///
+/// `frame` holds the tag and the count. The last lane of the state shares its cell. As for a leaf key, the chip leaves the
+/// other limbs of that lane open.
+fn absorb_pair(
+    mut c: rvm.Circuit, state: Option<rvm.Var>, frame: rvm.Var, left: [rvm.Var; 3], right: [rvm.Var; 3],
+) -> rvm.Var {
+    let (first, second) = (rvm.Var.ZERO, frame)
+    if state is .Some(s) {
+        c.base_element(s.at(1))
+        first = s
+        second = c.sum([s.at(1), frame])
+    }
+    c.compress([first, second, left[0], left[1], left[2], right[0], right[1], right[2]])
+}
+
+/// Constrain the public words to the statement of a batch, whose length is even and not zero.
+fn commit(mut c: rvm.Circuit, leaves: [[rvm.Var; 3]]) {
+    let frame = c.constant(field.Ef.new(field.Fp.ZERO, AGG_LEAF_V1, field.Fp.from_u64(leaves.len())))
+    let state: Option<rvm.Var> = .None
+    for j in 0..leaves.len() / 2 { state = .Some(absorb_pair(mut c, state, frame, leaves[2 * j], leaves[2 * j + 1])) }
+    let digest = state ?? rvm.Var.ZERO
+    let (u, u2) = (c.constant(rvm.U), c.constant(rvm.U2))
+    let first = c.dot([(u, rvm.Var.public(6)), (u2, rvm.Var.public(7))], rvm.Var.public(5))
+    c.equal(first, digest)
+    c.equal(rvm.Var.public(8), digest.at(1))
+    let zkvm = aggregate_id(mut c)
+    c.equal(rvm.Var.public(0), zkvm)
+    let lanes = rvm.words_of(AGGREGATE_VKEY_V1).lanes
+    for i in 0..4u64 {
+        let lane = c.base(lanes[i])
+        c.equal(rvm.Var.public(1 + i), lane)
+    }
+}
+
+/// [[aggregate]] for children of any one shape and any claimed statement. Their number is even and not zero.
+fn circuit(
+    policy: rvm.Policy, layout: rvm.Layout, claim: statement.PublicInputs, children: [Child],
+) -> rvm.Circuit fails { rvm.RvmError } {
+    if children.len() == 0 || children.len() % 2 != 0 { fail .Statement }
+    let schedule = policy.schedule()?
+    let c = rvm.Circuit.new(rvm.public_words(claim))
+    let leaves = Vec.with_capacity<[rvm.Var; 3]>(children.len())
+    for i in 0..children.len() {
+        if i > 0 { c.restart() }
+        let child = children[i]
+        let description = rvm.Key { policy, layout, program: child.program }.description()?
+        let inner = rvm.recursion.verify(
+            mut c, .Digits, layout, schedule, description, child.program, rvm.public_words(child.public), mut child.proof,
+        )
+        leaves.push(leaf(mut c, inner))
+    }
+    commit(mut c, leaves)
+    c
+}
+
+/// Verify two children and commit to their statements. Returns the statement to prove for [[Aggregate.KEY]] and the machine
+/// with its witness. Rejects an aggregate as a child.
+pub fn aggregate(children: [Child; 2]) -> (statement.PublicInputs, Machine<Aggregate>) fails { rvm.RvmError } {
+    let (public, circuit) = normalized(children)?
+    (public, Machine.two(rvm.Policy.AGG_BRIDGE_N22, move circuit)?)
+}
+
+/// [[aggregate]] for four children, to prove for [[Aggregate4.KEY]]. Rejects an aggregate as a child.
+pub fn aggregate4(children: [Child; 4]) -> (statement.PublicInputs, Machine<Aggregate4>) fails { rvm.RvmError } {
+    let (public, circuit) = normalized(children)?
+    (public, Machine.four(rvm.Policy.AGG_BRIDGE_N22, move circuit)?)
+}
+
+/// Statement and circuit of a batch of children under [[Child.key]].
+fn normalized(children: [Child]) -> (statement.PublicInputs, rvm.Circuit) fails { rvm.RvmError } {
+    let public = batch(leaves_of(children))?
+    (public, circuit(rvm.Policy.AGG_SHRINK_N20, rvm.Layout.SHRINK_N20, public, children)?)
+}
+
+fn leaves_of(children: [Child]) -> Vec<AggregateLeaf> {
+    let out = Vec.with_capacity<AggregateLeaf>(children.len())
+    for c in children { out.push(AggregateLeaf.new(c.program, c.public)) }
+    out
+}
+
+/// Compile the key of the aggregate, which is [[Aggregate.KEY]].
+pub fn key() -> rvm.Key<Aggregate> fails { rvm.RvmError } {
+    let (_, machine) = aggregate([Child.blank(), Child.blank()])?
+    machine.key(rvm.Policy.AGG_BRIDGE_N22)
+}
+
+/// Compile the key of the aggregate of four, which is [[Aggregate4.KEY]].
+pub fn key4() -> rvm.Key<Aggregate4> fails { rvm.RvmError } {
+    let (_, machine) = aggregate4([Child.blank(), Child.blank(), Child.blank(), Child.blank()])?
+    machine.key(rvm.Policy.AGG_BRIDGE_N22)
+}
+
+/// Programs of a leaf of an [[Aggregate4]] for a trusted client key, innermost first: the first proof, its bridge and the
+/// normalized shrink. The leaf key is their `registry.chain_vkey` of `late.Key.vk`.
+///
+/// Derive the accepted leaf keys with this function. The last program alone shows the bridge schedule and not the work of the
+/// first proof.
+///
+/// **leanPCS is admitted for the soundness of the wrapper alone**, without the error of its client. With that error no batch
+/// of four leanPCS leaves has 129 bits: rate 1/16 has 128.754679 with 16 bits of work and 128.812504 with `late.MoreWork`. See
+/// `docs/security.md`.
+///
+/// Rejects a relation that [[Aggregate4.admits]] does not.
+pub fn leaf_programs4<A: rvm.late.Air>(
+    air: A, key: rvm.late.Key,
+) -> [transcript.poseidon2.Digest; 3] fails { rvm.RvmError } {
+    if !Aggregate4.admits(air) { fail .Statement }
+    let public = statement.PublicInputs { zkvm_id: air.zkvm_id(), program_vkey: key.vk(air)?, public_values_hash: [0; 32] }
+    let (_, circuit) = rvm.recursion.late.bridge(air, key, public, .None)?
+    let policy = rvm.Policy.AGG_BRIDGE_N22
+    let f = rvm.recursion.complete(policy, move circuit)?
+    let bridge = rvm.Key { policy, layout: f.layout, program: f.program_digest() }
+    let shrink = rvm.recursion.shrink_key(rvm.Policy.AGG_SHRINK_N20, bridge)?
+    [key.program(air)?, bridge.program, shrink.program]
+}

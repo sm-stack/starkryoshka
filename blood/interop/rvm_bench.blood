@@ -7,7 +7,7 @@ namespace interop.rvm_bench
 priv const MS: u64 = 1_000_000
 
 /// Whether the filter on the command line is a part of one of the names.
-priv fn selected(prefix: str, parts: [str]) -> bool needs { std.sys.Env } {
+fn selected(prefix: str, parts: [str]) -> bool needs { std.sys.Env } {
     let .Some(filter) = std.sys.Env.arg(1) else { return true }
     for p in parts { if "${prefix}_$p$$".contains(filter) { return true } }
     false
@@ -17,13 +17,13 @@ priv const PARTS: [str; 5] = ["witness", "prove", "verify", "bytes", "prefix"]
 
 /// The best time since the start of each run.
 @derive(Copy)
-priv struct Watch { best: u64, start: u64 }
+struct Watch { best: u64, start: u64 }
 
-priv fn Watch.new() -> Watch { Watch { best: std.u64.MAX, start: 0 } }
-priv fn Watch.go(mut w: Watch) { w.start = std.perf.now_ns() }
-priv fn Watch.stop(mut w: Watch) { w.best = std.num.min(w.best, std.perf.now_ns() - w.start) }
+fn Watch.new() -> Watch { Watch { best: std.u64.MAX, start: 0 } }
+fn Watch.go(mut w: Watch) { w.start = std.perf.now_ns() }
+fn Watch.stop(mut w: Watch) { w.best = std.num.min(w.best, std.perf.now_ns() - w.start) }
 
-priv fn Watch.report(w: Watch, prefix: str, part: str) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+fn Watch.report(w: Watch, prefix: str, part: str) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     if selected(prefix, [part.clone()]) { interop.bench.report("${prefix}_$part", w.best, MS)? }
 }
 
@@ -65,7 +65,14 @@ priv fn adapter() -> interop.machine.Sample needs { std.tasks.Tasks } fails { rv
     interop.machine.sample(mut rng, 16, { _ => rvm.Policy.BRIDGE_N22 })?
 }
 
-priv fn prover(prefix: str, runs: u64, s: interop.machine.Sample) needs {
+fn prover(prefix: str, runs: u64, s: interop.machine.Sample) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
+    rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } { prover_of(prefix, runs, s.key, s.public, s.trace)? }
+
+fn prover_of<M: rvm.Air + std.Copy + std.Eq + std.Shareable>(
+    prefix: str, runs: u64, key: rvm.Key<M>, public: statement.PublicInputs, trace: rvm.Trace<M>,
+) needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator,
     rvm.Accelerator,
 } fails { rvm.RvmError, std.sys.IoError } {
@@ -73,14 +80,14 @@ priv fn prover(prefix: str, runs: u64, s: interop.machine.Sample) needs {
     let (w, proof): (Watch, Vec<u8>) = (Watch.new(), [])
     for _ in 0..if selected(prefix, ["prove"]) { runs } else { 1 } {
         w.go()
-        proof = rvm.prove(s.key, s.public, s.trace)?
+        proof = rvm.prove(key, public, trace)?
         w.stop()
     }
     w.report(prefix, "prove")?
     let w = Watch.new()
     for _ in 0..50u64 {
         w.go()
-        rvm.verify(s.key, s.public, proof)?
+        rvm.verify(key, public, proof)?
         w.stop()
     }
     w.report(prefix, "verify")?

@@ -1,0 +1,674 @@
+namespace rvm.gkr_keccak
+
+// The client prover and the recorder that these tests need.
+fn client_bytes() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { rvm.leanvm.golden_file("gkr_keccak.client")? }
+
+fn execution() -> rvm.leanvm.Recorded<GkrKeccakMembership> needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    let c = Client.decode(client_bytes()?)?
+    record<leanpcs.Poseidon2Goldilocks>(c.public, c.proof)?
+}
+
+fn golden() -> rvm.leanvm.Golden needs { std.sys.Fs } fails { rvm.RvmError, std.sys.IoError } {
+    let e = execution()?.execution
+    rvm.leanvm.golden_key(rvm.leanvm.golden_file("gkr_keccak.key")?, .LeanVm, e.bytecode, e.iv)?
+}
+
+/// A fresh depth-32 proof has the size and the wiring of the pinned one.
+fn check_depth32<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    rows: u64, checks: u64,
+) -> rvm.late.BaseTables needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Random, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.ProverError } {
+    let (siblings, path_bits): (Vec<[u8; 32]>, Vec<bool>) = ([], [])
+    for i in 0..32u64 {
+        siblings.push([i.to_u8(); 32])
+        path_bits.push(i % 3 == 0)
+    }
+    let secret = gkr_keccak.Secret { secret: [42; 32], siblings: move siblings, path_bits: move path_bits }
+    let .Some(s) = gkr_keccak.GkrKeccakMembership.statement(.Keccak256, secret) else { fail .Statement }
+    let proof = gkr_keccak.prove<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, secret)?
+    let e = record<H>(s, proof)?.execution
+    let base = e.compile(false)?
+    assert (base.rows, equalities(e)) == (rows, checks)
+    assert base.rows > 262_144 && base.rows <= 524_288
+    base
+}
+
+@timeout(ms: 900_000)
+test "a fresh depth-32 client has the registered wiring" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+        whir.Accelerator.Cpu,
+    } {
+        let fresh = check_depth32<leanpcs.Poseidon2Goldilocks>(306_810, 91)?
+        let made = execution()?
+        let pinned = made.execution.compile(false)?
+        assert pinned.rows == fresh.rows && pinned.fixed == fresh.fixed
+        assert rvm.late.fixed_commitment(made.air, pinned.fixed)? == golden()?.key.fixed
+    }
+}
+
+@timeout(ms: 120_000)
+test "a depth-32 client at rate 1/4 keeps its size" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { let _ = check_depth32<leanpcs.Poseidon2Rate4>(334_014, 112)? }
+}
+
+fn is_recorded(c: Client) -> bool { (try record<leanpcs.Poseidon2Goldilocks>(c.public, c.proof)) is .Ok(_) }
+
+@timeout(ms: 120_000)
+test "another statement or a longer client is rejected" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (made, g, n25) = (execution()?, golden()?, rvm.leanvm.golden_file("gkr_keccak.n25")?)
+        assert made.execution.pvh == g.public.public_values_hash
+        assert g.key.vk(made.air)? == g.public.program_vkey
+        rvm.late.verify(made.air, g.key, g.public, n25)?
+        for i in 0..4u64 {
+            let c = Client.decode(client_bytes()?)?
+            match i {
+                0 => c.public.root[0] ^= 1
+                1 => c.public.nullifier[31] ^= 1
+                2 => c.public.depth -= 1
+                _ => c.public.mode = .Shake256_320
+            }
+            let wrong = statement.PublicInputs { public_values_hash: public_hash(c.public), ..g.public }
+            assert wrong.public_values_hash != g.public.public_values_hash
+            assert (try rvm.late.verify(made.air, g.key, wrong, n25)) is .Err(_)
+            assert !is_recorded(c)
+        }
+        let c = Client.decode(client_bytes()?)?
+        assert is_recorded(c)
+        c.proof.stream.push(leanvm_verifier.E.ZERO)
+        assert !is_recorded(c)
+        let _ = c.proof.stream.try_pop()
+        c.proof.opening.push(0)
+        assert !is_recorded(c)
+        for cut in [0u64, 99, 100, 300] { assert (try Client.decode(client_bytes()?[..cut])) is .Err(_) }
+    }
+}
+
+fn is_rejected(e: rvm.leanvm.Execution) -> bool needs { std.tasks.Tasks } { (try e.compile(false)) is .Err(.Statement) }
+
+fn first_cell(e: rvm.leanvm.Execution, kind: leanvm_verifier.Input) -> u64 {
+    std.slice.find_index(e.w.cells, { c => c.input == .Some(kind) }) ?? e.w.cells.len()
+}
+
+/// Recordings that do not match the program.
+fn check_malformed(move e: rvm.leanvm.Execution) needs { std.test.Asserts, std.tasks.Tasks } fails { rvm.RvmError } {
+    let malformed = move e
+    assert malformed.compile(false)?.rows < malformed.height
+    malformed.w.paths[0].zeros = 1
+    assert is_rejected(malformed)
+    malformed.w.paths[0].zeros = 0
+    let id = first_cell(malformed, .Public)
+    malformed.w.cells[id].input = .Some(.Deferred)
+    assert is_rejected(malformed)
+    malformed.w.cells[id].input = .Some(.Public)
+    let extra = first_cell(malformed, .Leaf)
+    malformed.w.cells[extra].input = .Some(.Public)
+    assert is_rejected(malformed)
+    malformed.w.cells[extra].input = .Some(.Leaf)
+    // The first and the last public word with two limbs, and one more word.
+    let public = rvm.leanvm.Inputs.of(malformed.w, .Public)
+    for id in [public.ids[0], public.ids[public.ids.len() - 1]] {
+        malformed.w.cells[id].width = 2
+        assert is_rejected(malformed)
+        malformed.w.cells[id].width = 1
+    }
+    assert rvm.leanvm.is_refused(malformed, { mut w => rvm.leanvm.extra_cell(mut w, .Public) })
+    let _ = malformed.w.queries.try_pop()
+    assert is_rejected(malformed)
+}
+
+@timeout(ms: 120_000)
+test "malformed recordings of the direct program are rejected" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let rvm.leanvm.Recorded { execution, .. } = execution()?
+        check_malformed(move execution)?
+    }
+}
+
+@timeout(ms: 120_000)
+test "the direct relation binds every source and the public value" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let e = execution()?.execution
+        let t = rvm.leanvm.tables_of(e)?
+        assert rvm.leanvm.first_failure(t.views(), t.relation).is_none()
+        let (r, checked) = (0u64, 0u64)
+        for cell in e.w.cells {
+            if cell.carries.is_some() { break }
+            if cell.input is .Some(kind) && (kind == .Public || kind == .Scalar || kind == .Claim || kind == .Inverse) {
+                t.check_bit(r, 0)
+                checked += 1
+            }
+            r += cell.width
+        }
+        assert checked > 500
+        t.check_changes([
+            (rvm.leanvm.CANON, 1, 0), (rvm.leanvm.WORK, 1, 2), (rvm.leanvm.NODE, 1, 24), (rvm.leanvm.PUBLIC, 1, 2),
+            (rvm.leanvm.WIRE, 2, 15), (rvm.leanvm.WIRE, 3, 3),
+        ])
+        for i in 0..4u64 {
+            let (open, own) = (t.open(t.row_of(rvm.leanvm.PUBLIC) + i), t.relation.public[5 + i])
+            assert t.holds(open)
+            t.relation.public[5 + i] = own.add(field.Ef.ONE)
+            assert !t.holds(open)
+            t.relation.public[5 + i] = own
+        }
+    }
+}
+
+@timeout(ms: 1_800_000)
+@tag("slow")
+test "the golden GKR-Keccak proof is reproduced" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let made = execution()?
+        rvm.leanvm.check_golden(made.air, made.execution, golden()?, rvm.leanvm.golden_file("gkr_keccak.n25")?)?
+    }
+}
+
+@timeout(ms: 120_000)
+test "the bridge accepts the golden GKR-Keccak proof" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        rvm.leanvm.check_bridge(GkrKeccakMembership { rate: .Rate16, size: .N25 }, golden()?, "gkr_keccak", 36_132, 21_584)?
+    }
+}
+
+/// A circuit, private inputs and public words.
+struct Instance { circuit: gkr_keccak.Blueprint, inputs: gkr_keccak.Inputs, public: Vec<u64> }
+
+fn words_of(bytes: [u8]) -> Vec<u64> {
+    let out = Vec.filled((bytes.len() + 7) / 8, 0u64)
+    for i in 0..bytes.len() { out[i / 8] |= bytes[i].to_u64() << (8 * (i % 8)) }
+    out
+}
+
+/// The first four words of a one-block Keccak-256 digest.
+fn digest_words(data: [u8]) -> Vec<u64> { words_of(leanpcs.sponge_block(data, 1)[..32]) }
+
+/// A leanSPHINCS signature, seven Merkle paths of depth 64 and an empty frontier.
+fn large_circuit(leaf: u8) -> Instance needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, gkr_keccak.BuildError,
+} {
+    let (text, lines): (str, Vec<Vec<u8>>) = (std.sys.Fs.read_text("../core/gkr-keccak/src/edsl/lean_sphincs_160.hex")?, [])
+    for line in text.lines() { lines.push(std.enc.hex_decode_vec(line)?) }
+    let public_bytes = lines[0].clone()
+    for i in 0..40u64 { public_bytes.push(((7 * i + 3) & 255).to_u8()) }
+    let inputs = gkr_keccak.Inputs { words: words_of(lines[1]), bits: [] }
+    let c = gkr_keccak.CircuitBuilder.new()
+    let key = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let message = [c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64(), c.public_word64()]
+    let signature: Vec<gkr_keccak.Word64> = []
+    for _ in 0..inputs.words.len() { signature.push(c.private_word64()) }
+    gkr_keccak.verify_lean_sphincs(mut c, gkr_keccak.LeanSphincsParams.STANDARD, key, message, signature)
+    let expected = c.public_digest()
+    for _ in 0..7u64 {
+        let node = c.private_digest()
+        let (siblings, bits): (Vec<[gkr_keccak.Word64; 4]>, Vec<gkr_keccak.Bit>) = ([], [])
+        for _ in 0..64u64 { siblings.push(c.private_digest()) }
+        for _ in 0..64u64 { bits.push(c.private_bit()) }
+        for _ in 0..4u64 { inputs.words.push(leaf.to_u64() * 0x0101_0101_0101_0101) }
+        for _ in 0..64 * 4u64 { inputs.words.push(0) }
+        for _ in 0..64u64 { inputs.bits.push(false) }
+        let root = c.merkle_root(.Keccak256, node, siblings, bits)
+        c.assert_eq_digest(root, expected)
+    }
+    let (count, frontier): (gkr_keccak.Word64, Vec<[gkr_keccak.Word64; 4]>) = (c.public_word64(), [])
+    for _ in 0..64u64 { frontier.push(c.private_digest()) }
+    for _ in 0..64 * 4u64 { inputs.words.push(0) }
+    let root = c.merkle_frontier_root(.Keccak256, frontier, count)
+    let claimed = c.public_digest()
+    c.assert_eq_digest(root, claimed)
+    let (path, empty): (Vec<u8>, Vec<u8>) = (Vec.filled(64, 0), Vec.filled(64, 0))
+    for i in 0..32u64 { path[i] = leaf }
+    for _ in 0..64u64 {
+        let next = leanpcs.sponge_block(path, 1)
+        for i in 0..32u64 { path[i] = next[i] }
+        let next = leanpcs.sponge_block(empty, 1)
+        for i in 0..32u64 {
+            empty[i] = next[i]
+            empty[32 + i] = next[i]
+        }
+    }
+    for x in path[..32] { public_bytes.push(x) }
+    for _ in 0..8u64 { public_bytes.push(0) }
+    for x in empty[..32] { public_bytes.push(x) }
+    Instance { circuit: c.compile()?, inputs: move inputs, public: words_of(public_bytes) }
+}
+
+fn blueprint_key<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    move circuit: gkr_keccak.Blueprint,
+) -> gkr_keccak.BlueprintKey<transcript.poseidon2.Digest> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator,
+} fails { leanvm_verifier.VerifierError } {
+    circuit.preprocess<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+}
+
+fn prove_blueprint<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    key: gkr_keccak.BlueprintKey<transcript.poseidon2.Digest>, inputs: gkr_keccak.Inputs, public: [u64],
+) -> gkr_keccak.SuccinctProof<transcript.poseidon2.Digest> needs {
+    leanvm_verifier.Trace, std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, std.sys.Random,
+} fails { gkr_keccak.ProverError } {
+    key.prove_succinct<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(inputs, public)?
+}
+
+/// Two instances of the large circuit give the same program, whose relation holds in every row.
+fn check_indexed<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(rows: u64, checks: u64) needs {
+    std.test.Asserts, std.sys.Fs, std.tasks.Tasks, std.sys.Random, leanvm_verifier.Trace, leanvm_verifier.Accelerator,
+    leanvm_verifier.NonceFinder,
+} fails {
+    rvm.RvmError, std.sys.IoError, std.Malformed, gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError,
+} {
+    let (one, two) = (large_circuit(0)?, large_circuit(1)?)
+    assert one.inputs.words != two.inputs.words && one.public != two.public
+    assert (one.circuit.permutations(), one.circuit.batch_size(), one.circuit.committed_n()) == (2557, 4096, 20)
+    let Instance { circuit, inputs, public } = move one
+    let key = blueprint_key<H>(move circuit)?
+    assert key.vk().index_n() == 18
+    let proof = prove_blueprint<H>(key, inputs, public)?
+    let made = record_blueprint<H>(key.vk(), public, proof, .Poseidon2, .Some(.N25))?
+    assert made.execution.pvh == blueprint_hash(public)
+    let wrong = public.clone()
+    wrong[0] ^= 1
+    let wrong_hash = blueprint_hash(wrong)
+    assert made.execution.pvh != wrong_hash
+    assert (try record_blueprint<H>(key.vk(), wrong, proof, .Poseidon2, .Some(.N25))) is .Err(.Relation)
+    proof.proof.opening[0] ^= 1
+    assert (try record_blueprint<H>(key.vk(), public, proof, .Poseidon2, .Some(.N25))) is .Err(.Relation)
+    let other = record_blueprint<H>(key.vk(), two.public, prove_blueprint<H>(key, two.inputs, two.public)?, .Poseidon2, .Some(.N25))?
+    assert made.execution.pvh != other.execution.pvh
+    let t = rvm.leanvm.tables_of(made.execution)?
+    assert (t.base.rows, equalities(made.execution)) == (rows, checks)
+    assert rvm.leanvm.first_failure(t.views(), t.relation).is_none()
+    let (first, rejected) = (t.row_of(rvm.leanvm.PUBLIC), false)
+    for i in 0..4u64 { t.relation.public[5 + i] = field.Ef.from_u64(std.bytes.load_u64_be(wrong_hash, 8 * i)) }
+    for r in first..first + 12 { rejected = rejected || !t.holds(t.open(r)) }
+    assert rejected
+    // The fixed table depends on no witness, public input or mask.
+    let rvm.leanvm.Tables { base, .. } = move t
+    let fresh = other.execution.compile(false)?
+    assert fresh.rows == base.rows && fresh.fixed == base.fixed
+}
+
+@timeout(ms: 120_000)
+test "the large indexed circuit fits n25" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_indexed<leanpcs.Poseidon2Goldilocks>(410_331, 103)? }
+}
+
+@timeout(ms: 120_000)
+test "the large indexed circuit fits n25 at rate 1/4" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_indexed<leanpcs.Poseidon2Rate4>(458_106, 110)? }
+}
+
+/// A chain of hashes that fills a batch of `2^log` but for one block. The first block is full, which needs the extra address
+/// of an output.
+fn chain_circuit(log: u64) -> gkr_keccak.Blueprint fails { gkr_keccak.BuildError } {
+    let c = gkr_keccak.CircuitBuilder.new()
+    let seed = c.private_word64()
+    let digest = c.keccak256([seed; 17])
+    for _ in 0..(1u64 << (log - 1)) - 1 { digest = c.keccak256(digest) }
+    let expected = c.public_digest()
+    c.assert_eq_digest(digest, expected)
+    c.compile()?
+}
+
+/// Rows, equalities and the fixed table for this seed.
+fn chain_program<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    key: gkr_keccak.BlueprintKey<transcript.poseidon2.Digest>, rounds: u64, seed: u8,
+) -> (u64, u64, Vec<field.Fp>) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Random, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.ProverError } {
+    let digest = leanpcs.sponge_block([seed; 136], 1)
+    for _ in 0..rounds { digest = leanpcs.sponge_block(digest[..32], 1) }
+    let (public, inputs) = (words_of(digest[..32]), gkr_keccak.Inputs { words: [seed.to_u64() * 0x0101_0101_0101_0101], bits: [] })
+    assert key.program().eval_native(inputs, public)
+    let e = record_blueprint<H>(key.vk(), public, prove_blueprint<H>(key, inputs, public)?, .Poseidon2, .Some(.N25))?.execution
+    let rvm.late.BaseTables { fixed, rows, .. } = e.compile(false)?
+    assert rows < e.height
+    // The documented budget of recorded equality checks.
+    assert equalities(e) <= 160
+    (rows, equalities(e), move fixed)
+}
+
+fn check_chain<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(log: u64) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Random, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let (circuit, rounds) = (chain_circuit(log)?, (1u64 << (log - 1)) - 1)
+    assert (circuit.batch_size(), circuit.committed_n()) == (1u64 << log, log + 8)
+    let key = blueprint_key<H>(move circuit)?
+    assert key.vk().committed_n() == log + 8
+    let (rows, checks, fixed) = chain_program<H>(key, rounds, 7)?
+    let (other_rows, other_checks, other) = chain_program<H>(key, rounds, 42)?
+    assert (rows, checks) == (other_rows, other_checks) && fixed == other
+}
+
+fn check_chains(log: u64) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Random, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    check_chain<leanpcs.Poseidon2Goldilocks>(log)?
+    check_chain<leanpcs.Poseidon2Rate4>(log)?
+}
+
+@timeout(ms: 900_000)
+test "a batch of 8192 permutations fits n25" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_chains(13)? }
+}
+
+@tag("slow")
+@timeout(ms: 900_000)
+test "a batch of 16384 permutations fits n25" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_chains(14)? }
+}
+
+@tag("slow")
+@timeout(ms: 900_000)
+test "a batch of 32768 permutations fits n25" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_chains(15)? }
+}
+
+@tag("slow")
+@timeout(ms: 900_000)
+test "a batch of 65536 permutations fits n25" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } { check_chains(16)? }
+}
+
+fn pair_circuit(reverse: bool) -> gkr_keccak.Blueprint fails { gkr_keccak.BuildError } {
+    let c = gkr_keccak.CircuitBuilder.new()
+    let x = c.private_word64()
+    let y = c.const_word64(7)
+    let digest = c.keccak256(if reverse { [y, x] } else { [x, y] })
+    let expected = c.public_digest()
+    c.assert_eq_digest(digest, expected)
+    c.compile()?
+}
+
+fn is_replay_rejected<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    vk: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>, public: [u64],
+    proof: gkr_keccak.SuccinctProof<transcript.poseidon2.Digest>,
+) -> bool { (try record_blueprint<H>(vk, public, proof, .Poseidon2, .Some(.N25))) is .Err(.Relation) }
+
+/// The key of a circuit with one batch of `like` and these other parts.
+fn rebuilt<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    like: gkr_keccak.BlueprintVk<transcript.poseidon2.Digest>, batch: u64, program: [u8; 40], root: transcript.poseidon2.Digest,
+    count: u64,
+) -> gkr_keccak.BlueprintVk<transcript.poseidon2.Digest> fails { leanvm_verifier.VerifierError } {
+    gkr_keccak.BlueprintVk.from_parts<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(program, root, batch, 0, count, like.index_n())?
+}
+
+/// Another program, other public words, a changed key or proof, and malformed recordings.
+fn check_replays<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>() needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Random, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    // Equal operands give both programs the same witness and digest. The two orders are wired differently.
+    let (a, b) = (pair_circuit(false)?, pair_circuit(true)?)
+    let block: Vec<u8> = []
+    for i in 0..16u64 { block.push(if i % 8 == 0 { 7 } else { 0 }) }
+    let (inputs, public) = (gkr_keccak.Inputs { words: [7], bits: [] }, digest_words(block))
+    assert a.eval_native(inputs, public) && b.eval_native(inputs, public)
+    let (program, other_program, batch) = (a.verifying_key(), b.verifying_key(), a.batch_size())
+    assert batch == b.batch_size()
+    let (key, other) = (blueprint_key<H>(move a)?, blueprint_key<H>(move b)?.vk())
+    let vk = key.vk()
+    assert vk.header() == other.header() && vk.commitment() != other.commitment()
+    let proof = prove_blueprint<H>(key, inputs, public)?
+    let changed = public.clone()
+    changed[0] ^= 1
+    assert is_replay_rejected<H>(vk, changed, proof) && is_replay_rejected<H>(other, public, proof)
+    let (root, count) = (vk.index_root(), public.len())
+    assert rebuilt<H>(vk, batch, program, root, count)?.commitment() == vk.commitment()
+    assert rebuilt<H>(vk, batch, other_program, other.index_root(), count)?.commitment() == other.commitment()
+    let flipped = root.encode()
+    flipped[7] ^= 1
+    let .Some(wrong_root) = transcript.poseidon2.Digest.decode(flipped) else { fail .Encoding }
+    assert is_replay_rejected<H>(rebuilt<H>(vk, batch, program, wrong_root, count)?, public, proof)
+    let altered = program
+    altered[0] ^= 1
+    assert is_replay_rejected<H>(rebuilt<H>(vk, batch, altered, root, count)?, public, proof)
+    assert is_replay_rejected<H>(rebuilt<H>(vk, batch, program, root, count + 1)?, public, proof)
+    let made = record_blueprint<H>(vk, public, proof, .Poseidon2, .Some(.N25))?
+    for mutation in 0..6u64 {
+        let bad = gkr_keccak.SuccinctProof {
+            proof: gkr_keccak.Proof { root: proof.proof.root, stream: proof.proof.stream.clone(), opening: proof.proof.opening.clone() },
+        }
+        assert !is_replay_rejected<H>(vk, public, bad)
+        match mutation {
+            0 => { let _ = bad.proof.stream.try_pop() }
+            1 => bad.proof.stream.push(leanvm_verifier.E.ZERO)
+            2 => bad.proof.stream[0] = bad.proof.stream[0].add(leanvm_verifier.E.ONE)
+            3 => { let _ = bad.proof.opening.try_pop() }
+            4 => bad.proof.opening.push(0)
+            _ => bad.proof.opening[0] ^= 1
+        }
+        assert is_replay_rejected<H>(vk, public, bad)
+    }
+    let rvm.leanvm.Recorded { execution, .. } = move made
+    check_malformed(move execution)?
+}
+
+@timeout(ms: 900_000)
+test "replayed and changed indexed proofs are rejected" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        check_replays<leanpcs.Poseidon2Goldilocks>()?
+        check_replays<leanpcs.Poseidon2Rate4>()?
+    }
+}
+
+// Public words never leave a single byte of padding, so cover that case on the sponge.
+test "the count of Keccak rows is exact" {
+    provide { std.tasks.PoolTasks } {
+        for len in [0u64, 1, 32, 134, 135, 136, 137, 270, 271, 272] {
+            let b = rvm.leanvm.Builder.new(1 << 16, false)
+            b.zero = b.constant(0)
+            let hash = b.keccak(Vec.filled(len, b.zero))
+            let expected = rvm.leanvm.hash_literal(Vec.filled(len, 0u8))
+            for i in 0..32u64 { assert hash[i].value.to_u64() == expected[i].to_u64() }
+            assert b.finish().rows == 1 + rvm.leanvm.keccak_rows(len)
+        }
+    }
+}
+
+/// Each public word equals a private one. An unrelated permutation fills the batch.
+fn words_circuit(count: u64) -> gkr_keccak.Blueprint fails { gkr_keccak.BuildError } {
+    let c = gkr_keccak.CircuitBuilder.new()
+    let secret = c.private_word64()
+    let digest = c.keccak256([secret])
+    let expected = c.private_digest()
+    c.assert_eq_digest(digest, expected)
+    for _ in 0..count {
+        let word = c.private_word64()
+        let public = c.public_word64()
+        c.assert_eq_word64(word, public)
+    }
+    c.compile()?
+}
+
+/// Private inputs of [[words_circuit]].
+fn words_inputs(seed: u64, public: [u64]) -> gkr_keccak.Inputs {
+    let (bytes, words): (Vec<u8>, Vec<u64>) = ([], [seed])
+    bytes.push_u64_le(seed)
+    words.append_copy(digest_words(bytes))
+    for x in public { words.push(x) }
+    gkr_keccak.Inputs { words: move words, bits: [] }
+}
+
+/// Different words for every seed and position.
+fn spread(seed: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(seed.wrapping_mul(2 * i + 1).rotate_left(17)) }
+    out
+}
+
+fn check_public_length<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(count: u64, keys: bool) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Random, leanvm_verifier.Trace, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+    whir.Accelerator, std.sys.Fs,
+} fails { rvm.RvmError, gkr_keccak.BuildError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let key = blueprint_key<H>(words_circuit(count)?)?
+    let vk = key.vk()
+    let (seed, size): (u64, Option<BlueprintSchedule>) = (0x0123_4567_89ab_cdef, .Some(.N25))
+    let public = spread(seed, count)
+    let proof = prove_blueprint<H>(key, words_inputs(seed, public), public)?
+    let made = record_blueprint<H>(vk, public, proof, .Keccak256, size)?
+    let input = gkr_keccak.BLUEPRINT_KECCAK_DOMAIN.to_vec()
+    for x in public { input.push_u64_le(x) }
+    assert made.execution.pvh == gkr_keccak.blueprint_keccak_hash(public) && made.execution.pvh == rvm.leanvm.hash_literal(input)
+    // Compiling compares its rows with the count from before.
+    let base = made.execution.compile(false)?
+    let poseidon = record_blueprint<H>(vk, public, proof, .Poseidon2, size)?
+    assert poseidon.execution.pvh == blueprint_hash(public) && poseidon.execution.pvh != made.execution.pvh
+    let (blocks, words) = ((32 + 8 * count) / 136 + 1, count + 1)
+    let other = poseidon.execution.compile(false)?
+    let (ours, theirs) = (10 + 10_656 * blocks + 136 * (blocks - 1), 12 + 3 * ((words + 8) / 9) + (8 * words + 11) / 12)
+    assert base.rows + theirs == other.rows + ours
+    assert base.fixed != other.fixed
+    if keys {
+        // Only the fixed table separates the keys of the two programs.
+        let one = made.execution.key(rvm.late.fixed_commitment(made.air, base.fixed)?)
+        let two = poseidon.execution.key(rvm.late.fixed_commitment(made.air, other.fixed)?)
+        assert one.bytecode == two.bytecode && one.iv == two.iv && one.vk(made.air)? != two.vk(poseidon.air)?
+    }
+    rvm.leanvm.drop_tables(move other)
+    let second = spread(42, count)
+    let fresh = record_blueprint<H>(vk, second, prove_blueprint<H>(key, words_inputs(42, second), second)?, .Keccak256, size)?
+    assert fresh.execution.compile(false)?.fixed == base.fixed
+    for i in 0..count {
+        let changed = public.clone()
+        changed[i] ^= 1u64 << (i % 64)
+        assert gkr_keccak.blueprint_keccak_hash(changed) != made.execution.pvh
+        assert (try record_blueprint<H>(vk, changed, proof, .Keccak256, size)) is .Err(.Relation)
+    }
+    let longer = public.clone()
+    longer.push(0)
+    assert (try record_blueprint<H>(vk, longer, proof, .Keccak256, size)) is .Err(_)
+    proof.proof.opening[0] ^= 1
+    assert (try record_blueprint<H>(vk, public, proof, .Keccak256, size)) is .Err(_)
+    // One public word too many or too few.
+    let rvm.leanvm.Recorded { execution, .. } = move made
+    let (from, to): (leanvm_verifier.Input, leanvm_verifier.Input) = if count == 0 { (.Leaf, .Public) } else { (.Public, .Deferred) }
+    let id = first_cell(execution, from)
+    execution.w.cells[id].input = .Some(to)
+    assert is_rejected(execution)
+}
+
+// 12 words leave the shortest padding, 13 fill a block and 30 span three.
+@timeout(ms: 900_000)
+test "the Keccak public hash covers up to a dozen words" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+        whir.Accelerator.Cpu,
+    } { for count in [0u64, 1, 4, 12] { check_public_length<leanpcs.Poseidon2Goldilocks>(count, count == 14)? } }
+}
+
+@timeout(ms: 900_000)
+test "the Keccak public hash covers several blocks" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+        whir.Accelerator.Cpu,
+    } { for count in [13u64, 14, 30] { check_public_length<leanpcs.Poseidon2Goldilocks>(count, count == 14)? } }
+}
+
+@timeout(ms: 900_000)
+test "the Keccak public hash covers two blocks at rate 1/4" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+        whir.Accelerator.Cpu,
+    } { check_public_length<leanpcs.Poseidon2Rate4>(14, false)? }
+}
+
+// Keccak takes 10,656 rows for 17 words.
+@timeout(ms: 120_000)
+test "a program with more rows than n25 needs n26" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let (key, public) = (blueprint_key<leanpcs.Poseidon2Rate4>(words_circuit(900)?)?, spread(3, 900))
+        let (vk, proof) = (key.vk(), prove_blueprint<leanpcs.Poseidon2Rate4>(key, words_inputs(3, public), public)?)
+        assert (try record_blueprint<leanpcs.Poseidon2Rate4>(vk, public, proof, .Keccak256, .Some(.N25))) is .Err(.Statement)
+        assert record_blueprint<leanpcs.Poseidon2Rate4>(vk, public, proof, .Keccak256, .None)?.air.size == .N26
+        assert record_blueprint<leanpcs.Poseidon2Rate4>(vk, public, proof, .Poseidon2, .None)?.air.size == .N25
+    }
+}
+
+test "first proof sizes are distinct programs" {
+    assert BlueprintSchedule.for_rows(1) == .Some(.N25) && BlueprintSchedule.for_rows(524_288) == .Some(.N25)
+    assert BlueprintSchedule.for_rows(524_289) == .Some(.N26) && BlueprintSchedule.for_rows(1_048_576) == .Some(.N26)
+    assert BlueprintSchedule.for_rows(1_048_577).is_none()
+    assert BlueprintSchedule.N25.name() == "n25" && BlueprintSchedule.N26.name() == "n26"
+    assert BlueprintSchedule.N25.schedule() == whir.DUAL_N25 && BlueprintSchedule.N26.schedule() == whir.DUAL_N26
+    let (one, two) = (transcript.poseidon2.Digest { lanes: [field.Fp.ONE; 4] }, transcript.poseidon2.Digest { lanes: [field.Fp.TWO; 4] })
+    let key = rvm.late.Key { bytecode: one, iv: [7; 32], fixed: rvm.late.Commitment { root: two, first: field.Fp.ZERO } }
+    let (shapes, keys): (Vec<Vec<u8>>, Vec<[u8; 32]>) = ([], [])
+    let rates: [rvm.leanpcs.RateProfile; 2] = [.Rate16, .Rate4]
+    for rate in rates {
+        for size in BlueprintSchedule.ALL {
+            let air = GkrKeccakMembership { rate, size }
+            let (shape, vk) = (rvm.late.Air.shape(air), key.vk(air)?)
+            for i in 0..shapes.len() { assert shapes[i] != shape && keys[i] != vk }
+            shapes.push(move shape)
+            keys.push(vk)
+        }
+    }
+    assert shapes[1] == b"LeanPcs/v2/gkr-keccak/n26/p2/r16f5/work17/no-retries/24x4".to_vec()
+    assert shapes[2] == b"LeanPcs/v2/gkr-keccak/p2/r4f5/work17/no-retries/24x4".to_vec()
+}
+
+/// The tables that the prover takes for an execution, given a registration.
+fn warm_tables(
+    e: rvm.leanvm.Execution, registered: rvm.late.Wiring,
+) -> rvm.late.BaseTables needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    provide { rvm.leanvm.Prover(e) } { rvm.late.Prover.base(.Some(registered))? }
+}
+
+// n26 has the instructions of n25 and more padding. With a registered table, the compiler gives the same main one alone.
+@timeout(ms: 120_000)
+test "n26 and registered tables match n25" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, leanvm_verifier.Trace.Off, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let key = blueprint_key<leanpcs.Poseidon2Rate4>(words_circuit(1)?)?
+        let vk = key.vk()
+        let proof = prove_blueprint<leanpcs.Poseidon2Rate4>(key, words_inputs(5, [4]), [4])?
+        let small = record_blueprint<leanpcs.Poseidon2Rate4>(vk, [4], proof, .Keccak256, .None)?
+        assert small.air.size == .N25
+        let large = record_blueprint<leanpcs.Poseidon2Rate4>(vk, [4], proof, .Keccak256, .Some(.N26))?
+        assert large.air.size == .N26 && large.execution.pvh == small.execution.pvh
+        let (one, two) = (small.execution.compile(false)?, large.execution.compile(false)?)
+        let (h, g) = (BlueprintSchedule.N25.height(), BlueprintSchedule.N26.height())
+        assert one.rows == two.rows && one.wiring != two.wiring
+        assert one.fixed.len() == 64 * h && two.fixed.len() == 64 * g && one.main.len() == 64 * h && two.main.len() == 64 * g
+        for c in 0..64u64 {
+            assert one.fixed[c * h..(c + 1) * h] == two.fixed[c * g..c * g + h] && one.main[c * h..(c + 1) * h] == two.main[c * g..c * g + h]
+            assert std.slice.all(two.fixed[c * g + h..(c + 1) * g], { x => x == field.Fp.ZERO })
+            assert std.slice.all(two.main[c * g + h..(c + 1) * g], { x => x == field.Fp.ZERO })
+        }
+        rvm.leanvm.drop_tables(move two)
+        // Another proof of the same program needs no fixed table.
+        let .Some(wiring) = one.wiring else { fail rvm.RvmError.Statement }
+        let proof = prove_blueprint<leanpcs.Poseidon2Rate4>(key, words_inputs(9, [8]), [8])?
+        let other = record_blueprint<leanpcs.Poseidon2Rate4>(vk, [8], proof, .Keccak256, .None)?
+        let warm = warm_tables(other.execution, wiring)?
+        assert warm.fixed.len() == 0 && warm.wiring == .Some(wiring)
+        let cold = other.execution.compile(false)?
+        assert cold.main == warm.main && cold.rows == warm.rows && cold.fixed == one.fixed && cold.main != one.main
+        // Another program gets its own table, which the prover then rejects.
+        let foreign = record_blueprint<leanpcs.Poseidon2Rate4>(vk, [8], proof, .Poseidon2, .None)?
+        let own = warm_tables(foreign.execution, wiring)?
+        assert own.wiring != .Some(wiring) && own.fixed.len() == one.fixed.len() && own.fixed != one.fixed
+    }
+}

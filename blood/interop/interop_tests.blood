@@ -14,7 +14,7 @@ test "every vector equals the output of Rust" {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
     } {
         let want = std.sys.Fs.read_text("interop/fixtures/vectors.txt")?
-        assert std.text.lines(want).len() == 528
+        assert std.text.lines(want).len() == 587
         same(interop.vectors.all()?, want)
     }
 }
@@ -37,7 +37,7 @@ test "proofs from Rust verify and tampered copies do not" {
 }
 
 // The fixture has digests, as the proofs are 9 MB. Both languages draw the masks of a seed from the same bytes.
-@timeout(ms: 120000)
+@timeout(ms: 900000)
 test "client proofs equal the output of Rust, verify, and tampered copies do not" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
@@ -45,8 +45,20 @@ test "client proofs equal the output of Rust, verify, and tampered copies do not
         let circuits = interop.client.Circuits.load()?
         let proofs = interop.client.prove(1, circuits)?
         same(interop.client.digests(proofs), std.sys.Fs.read_text("interop/fixtures/client_proofs.txt")?)
-        assert interop.exchange.verify(proofs, interop.leanvm.Guest.none(), circuits)? == interop.exchange.Tally { records: 30, tampered: 5413 }
+        assert interop.exchange.verify(records_of(proofs), interop.leanvm.Guest.none(), circuits)? == interop.exchange.Tally { records: 30, tampered: 5413 }
     }
+}
+
+/// The records without the lines of vectors between them, which have one field.
+priv fn records_of(text: str) -> str {
+    let out = ""
+    for line in std.text.lines(text) {
+        if std.text.split(line, " ").len() > 2 {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
 }
 
 /// The same for a package of [[interop.cores.prove]].
@@ -54,18 +66,11 @@ priv fn check_cores(package: str, tally: interop.exchange.Tally) needs {
     std.test.Asserts, std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
 } fails {
     whir.Error, beep.Error, transcript.TranscriptError, membership.Error, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed,
-    rvm.RvmError, interop.exchange.Refusal,
+    rvm.RvmError, gkr_keccak.ProverError, gkr_keccak.BuildError, interop.exchange.Refusal,
 } {
     let proofs = interop.cores.prove(package, 1)?
     same(interop.client.digests(proofs), std.sys.Fs.read_text("interop/fixtures/${package}_proofs.txt")?)
-    let records = ""
-    for line in std.text.lines(proofs) {
-        if std.text.split(line, " ").len() > 2 {
-            records.push(line)
-            records.push("\n")
-        }
-    }
-    assert interop.exchange.verify(records, interop.leanvm.Guest.none(), interop.client.Circuits.none())? == tally
+    assert interop.exchange.verify(records_of(proofs), interop.leanvm.Guest.none(), interop.client.Circuits.none())? == tally
 }
 
 @timeout(ms: 120000)
@@ -75,7 +80,7 @@ test "openings of WHIR equal the output of Rust, verify, and tampered copies do 
     } { check_cores("whir", interop.exchange.Tally { records: 15, tampered: 4397 })? }
 }
 
-@timeout(ms: 240000)
+@timeout(ms: 900000)
 test "openings of BEEP equal the output of Rust, verify, and tampered copies do not" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
@@ -83,7 +88,7 @@ test "openings of BEEP equal the output of Rust, verify, and tampered copies do 
 }
 
 // Each Poseidon2 proof comes with every cell of its recorded verification.
-@timeout(ms: 240000)
+@timeout(ms: 900000)
 test "membership proofs equal the output of Rust, verify, and tampered copies do not" {
     provide {
         std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,

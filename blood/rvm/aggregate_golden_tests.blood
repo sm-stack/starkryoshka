@@ -1,0 +1,175 @@
+/// The pinned chains of both aggregates, from the first proofs to the input of the fixed core. Proofs of these machines have no
+/// masks, so Blood has to produce the bytes of the Rust crate.
+namespace rvm.aggregate
+
+/// A leaf of `aggregate.json` or `aggregate4.json` with its normalized proof.
+struct Pinned { programs: [transcript.poseidon2.Digest; 3], vk: [u8; 32], hash: [u8; 32], bytes: Vec<u8> }
+
+/// All 32-byte strings of a file, in order: for each leaf its three programs, key and hash, then the same of the aggregate.
+fn hex_words(name: str) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (out, parts): (Vec<[u8; 32]>, Vec<str>) = ([], std.text.split(std.sys.Fs.read_text("../core/l1-verifier/fixtures/$name")?, "\"0x"))
+    for p in parts[1..] { out.push(rvm.leanvm.bytes32(std.enc.hex_decode_vec(std.text.split(p, "\"")[0])?)) }
+    out
+}
+
+fn pinned(
+    words: Vec<[u8; 32]>, leaf: u64, proof: str,
+) -> Pinned needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } {
+    let at = 5 * leaf
+    Pinned {
+        programs: [
+            rvm.leanvm.digest_of(words[at])?, rvm.leanvm.digest_of(words[at + 1])?, rvm.leanvm.digest_of(words[at + 2])?,
+        ],
+        vk: words[at + 3], hash: words[at + 4], bytes: rvm.leanvm.golden_file(proof)?,
+    }
+}
+
+/// The statement of the normalized proof.
+fn Pinned.public(p: Pinned) -> statement.PublicInputs {
+    statement.PublicInputs {
+        zkvm_id: .LeanVm, program_vkey: rvm.registry.chain_vkey([p.programs[0], p.programs[1]], p.vk), public_values_hash: p.hash,
+    }
+}
+
+fn Pinned.child(p: Pinned) -> Child {
+    Child { program: p.programs[2], public: p.public(), proof: rvm.recursion.ProofReader.new(p.bytes) }
+}
+
+fn Pinned.check(p: Pinned) fails { rvm.RvmError } { rvm.verify(Child.key(p.programs[2]), p.public(), p.bytes)? }
+
+/// Take a first proof to the shape of all children.
+fn check_leaf<A: rvm.late.Air + std.Copy>(air: A, g: rvm.leanvm.Golden, first: [u8], want: Pinned) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Fs, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError } {
+    assert g.key.vk(air)? == want.vk && g.key.program(air)? == want.programs[0]
+    let (public, c) = rvm.recursion.late.bridge(air, g.key, g.public, .Some(first))?
+    let f = rvm.recursion.complete(rvm.Policy.AGG_BRIDGE_N22, c)?
+    let bridge = rvm.Key { policy: rvm.Policy.AGG_BRIDGE_N22, layout: f.layout, program: f.program_digest() }
+    assert bridge.program == want.programs[1]
+    let n22 = rvm.prove(bridge, public, f.trace())?
+    rvm.verify(bridge, public, n22)?
+    let reader = rvm.recursion.ProofReader.new(n22)
+    let (public, c) = rvm.recursion.shrink(bridge, public, mut reader)?
+    assert public == want.public()
+    let f = rvm.recursion.complete(rvm.Policy.AGG_SHRINK_N20, c)?
+    let key = rvm.Key { policy: rvm.Policy.AGG_SHRINK_N20, layout: f.layout, program: f.program_digest() }
+    assert key == Child.key(want.programs[2])
+    assert rvm.prove(key, public, f.trace())? == want.bytes
+    rvm.verify(key, public, want.bytes)?
+}
+
+@timeout(ms: 1_800_000)
+@tag("slow")
+test "the leanVM leaf is reproduced" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let want = pinned(hex_words("aggregate.json")?, 0, "aggregate_leanvm.n20")?
+        check_leaf(rvm.leanvm.LeanVm {}, rvm.leanvm.golden()?, rvm.leanvm.golden_file("leanvm.n25")?, want)?
+        // Aggregates of four take the same leaf.
+        let four = pinned(hex_words("aggregate4.json")?, 0, "aggregate_leanvm.n20")?
+        assert four.programs == want.programs && four.vk == want.vk && four.hash == want.hash
+        assert leaf_programs4(rvm.leanvm.LeanVm {}, rvm.leanvm.golden()?.key)? == want.programs
+    }
+}
+
+@timeout(ms: 1_800_000)
+@tag("slow")
+test "the GKR-Keccak leaf is reproduced" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let (air, want) = (rvm.gkr_keccak.execution()?.air, pinned(hex_words("aggregate.json")?, 1, "aggregate_gkr_keccak.n20")?)
+        check_leaf(air, rvm.gkr_keccak.golden()?, rvm.leanvm.golden_file("gkr_keccak.n25")?, want)?
+    }
+}
+
+// The first proof with the work that a batch of four requires. Its key, and so its leaf, differ from those of the pinned proof.
+@timeout(ms: 1_800_000)
+@tag("slow")
+test "the stronger GKR-Keccak leaf is reproduced" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let (made, g, words) = (rvm.gkr_keccak.execution()?, rvm.gkr_keccak.golden()?, hex_words("aggregate4.json")?)
+        let (weak, old) = (made.air, rvm.leanvm.golden_file("gkr_keccak.n25")?)
+        let (air, want) = (stronger(weak)?, pinned(words, 1, "aggregate4_gkr_keccak.n20")?)
+        let public = g.public.clone()
+        public.program_vkey = g.key.vk(air)?
+        assert public.program_vkey != g.public.program_vkey
+        assert leaf_programs4(air, g.key)? == want.programs
+        rvm.late.verify(weak, g.key, g.public, old)?
+        assert (try rvm.late.verify(air, g.key, public, old)) is .Err(_)
+        assert (try rvm.late.verify(air, g.key, g.public, old)) is .Err(_)
+        assert (try rvm.recursion.late.bridge(air, g.key, public, .Some(old))) is .Err(_)
+
+        let n25 = provide { rvm.leanvm.Prover(made.execution) } { rvm.late.prove(air, g.key, public)? }
+        rvm.late.verify(air, g.key, public, n25)?
+        assert (try rvm.late.verify(weak, g.key, g.public, n25)) is .Err(_)
+        check_leaf(air, rvm.leanvm.Golden { key: g.key, public }, n25, want)?
+        // The third leaf is the same one.
+        for i in 0..5u64 { assert words[5 + i] == words[10 + i] }
+    }
+}
+
+/// Prove an aggregate and the machine above it, and compare every byte with the pinned chain.
+fn check_chain<M: rvm.Air + std.Copy + std.Eq + std.Shareable>(
+    name: str, key: rvm.Key<M>, program: transcript.poseidon2.Digest, claim: statement.PublicInputs, trace: rvm.Trace<M>,
+    l1: statement.PublicInputs,
+) needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Fs, std.sys.Random, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError, std.sys.IoError } {
+    assert trace.layout == key.layout && trace.program == key.program
+    let (n22, n20) = (rvm.leanvm.golden_file("$name.n22")?, rvm.leanvm.golden_file("$name.n20")?)
+    assert rvm.prove(key, claim, trace)? == n22
+    rvm.verify(key, claim, n22)?
+    let reader = rvm.recursion.ProofReader.new(n22)
+    let (public, c) = rvm.recursion.shrink(key, claim, mut reader)?
+    let f = rvm.recursion.complete(rvm.Policy.SHRINK_N20, c)?
+    let above = rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: f.layout, program: f.program_digest() }
+    assert above == rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: rvm.Layout.SHRINK_N20, program }
+    assert rvm.prove(above, public, f.trace())? == n20
+    rvm.verify(above, public, n20)?
+    // The core verifies this proof for the statement that a consumer derives from the leaves.
+    assert rvm.recursion.outer_statement(above, public) == l1
+    let bytes: Vec<u8> = [l1.zkvm_id.to_u8()]
+    bytes.push_bytes(l1.program_vkey)
+    bytes.push_bytes(l1.public_values_hash)
+    assert rvm.leanvm.golden_file("$name.statement")? == bytes
+}
+
+@timeout(ms: 1_800_000)
+@tag("slow")
+test "the aggregate of two is reproduced" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let words = hex_words("aggregate.json")?
+        let (a, b) = (pinned(words, 0, "aggregate_leanvm.n20")?, pinned(words, 1, "aggregate_gkr_keccak.n20")?)
+        // Different systems. The last program is the same for all bridges of one layout.
+        assert a.programs[0] != b.programs[0] && a.programs[1] != b.programs[1] && a.programs[2] == AGG_SHRINK_PROGRAM
+        a.check()?
+        b.check()?
+        let kids = [a.child(), b.child()]
+        let l = leaves_of(kids)
+        assert l[0].chain_vkey == rvm.registry.chain_vkey(a.programs, a.vk)
+        let (claim, m) = aggregate(kids)?
+        check_chain("aggregate", Aggregate.KEY, Aggregate.SHRINK_PROGRAM, claim, m.trace(), Aggregate.l1_statement([l[0], l[1]])?)?
+    }
+}
+
+@timeout(ms: 1_800_000)
+@tag("slow")
+test "the aggregate of four is reproduced" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Host, transcript.Grinder.Cpu, transcript.Phases.Off, whir.Accelerator.Cpu, rvm.Accelerator.Cpu,
+    } {
+        let words = hex_words("aggregate4.json")?
+        let (a, b) = (pinned(words, 0, "aggregate_leanvm.n20")?, pinned(words, 1, "aggregate4_gkr_keccak.n20")?)
+        a.check()?
+        b.check()?
+        let kids = [a.child(), b.child(), b.child(), a.child()]
+        let (l, (claim, m)) = (first_four(leaves_of(kids)), aggregate4(kids)?)
+        check_chain("aggregate4", Aggregate4.KEY, Aggregate4.SHRINK_PROGRAM, claim, m.trace(), Aggregate4.l1_statement(l)?)?
+    }
+}

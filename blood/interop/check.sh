@@ -20,6 +20,12 @@ same() {
     wait "$job"
     cmp "$out/rust.txt" "$out/blood.txt"
 }
+# One after the other, as each needs 3.5 GB of memory and all cores.
+same_in_turn() {
+    "$rust" "$@" > "$out/rust.txt"
+    "$blood" "$@" > "$out/blood.txt"
+    cmp "$out/rust.txt" "$out/blood.txt"
+}
 # Each side checks the records in the other one's output, at the same time. A record has at least two
 # fields, other lines are vectors.
 cross() {
@@ -37,11 +43,18 @@ cmp "$out/rust.txt" interop/fixtures/vectors.txt
 echo "vectors: $(wc -l < "$out/rust.txt" | tr -d ' ') lines are the same"
 same prove 1
 cmp "$out/rust.txt" interop/fixtures/proofs.txt
-same client-proofs 1
+same_in_turn client-proofs 1
 "$rust" digests < "$out/rust.txt" | cmp - interop/fixtures/client_proofs.txt
 for part in whir beep membership rvm; do
     same core-proofs "$part" 1
     "$rust" digests < "$out/rust.txt" | cmp - "interop/fixtures/${part}_proofs.txt"
+done
+# The bridges of leanVM, leanPCS and the Keccak GKR, and both aggregates above them up to the fixed core of the L1 verifier. Each
+# side takes about four minutes, so a run without arguments has one seed of them.
+for seed in 1 "$@"; do
+    same_in_turn core-proofs bridges "$seed"
+    [ "$seed" != 1 ] || "$rust" digests < "$out/rust.txt" | cmp - interop/fixtures/bridges_proofs.txt
+    cross "bridges, seed $seed"
 done
 for seed in "${@:-2027}"; do
     same prove "$seed"
@@ -51,7 +64,7 @@ for seed in "${@:-2027}"; do
     echo "guest: $(wc -l < "$out/rust.txt" | tr -d ' ') lines are the same"
     cross "guest, seed $seed"
     # leanPCS, memberships, circuits and leanSPHINCS signatures, in every suite.
-    same client-proofs "$seed"
+    same_in_turn client-proofs "$seed"
     cross "client, seed $seed"
     # Openings of WHIR and BEEP, membership proofs with every cell of their recorded verification, and the recursive machine
     # up to the fixed core of the L1 verifier.

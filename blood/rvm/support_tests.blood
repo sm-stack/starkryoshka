@@ -121,3 +121,8 @@ fn shown(d: transcript.poseidon2.Digest) -> str { std.enc.hex_32(d.encode()) }
 
 /// Write one big-endian lane.
 fn put_lane(mut b: [u8; 32], lane: u64, v: u64) { for i in 0..8u64 { b[8 * lane + i] = ((v >> (56 - 8 * i)) & 0xff).to_u8() } }
+
+/// Put another capacity in the transcript state.
+fn Circuit.set_capacity(mut c: Circuit, capacity: [field.Fp; 4]) { for i in 0..4u64 { c.state[12 + i] = capacity[i] } }
+
+fn Circuit.capacity(c: Circuit) -> [field.Fp; 4] { [c.state[12], c.state[13], c.state[14], c.state[15]] }

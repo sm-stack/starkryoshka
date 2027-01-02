@@ -135,6 +135,7 @@ pub fn all() -> str needs {
     interop.client.vectors(mut out, interop.client.Circuits.load()?)?
     interop.cores.vectors(mut out)?
     interop.rvm.vectors(mut out)?
+    interop.bridges.vectors(mut out)?
     out
 }
 

@@ -448,9 +448,14 @@ fn secret(rng: &mut Rng, depth: usize) -> Secret {
 fn statement_bytes(s: &Statement) -> Vec<u8> {
     [&s.msg[..], &s.piop].concat()
 }
-fn membership<H: AppSuite>(rng: &mut Rng, name: &str, log: usize, depth: usize) {
+/// A random member with its public message.
+pub fn member(rng: &mut Rng, depth: usize) -> (Secret, Statement) {
     let secret = secret(rng, depth);
     let s = secret.statement_for(statement::key_of(bytes(rng)));
+    (secret, s)
+}
+fn membership<H: AppSuite>(rng: &mut Rng, name: &str, log: usize, depth: usize) {
+    let (secret, s) = member(rng, depth);
     let index = Index::<H>::new(log, depth).unwrap();
     let proof = prove_secret(&index, &s, &secret).unwrap();
     let vk = index.verifying_key();
@@ -493,7 +498,7 @@ fn membership_holds<H: AppSuite>(log_rows: usize, depth: usize, f: &[Vec<u8>]) -
     Some(verify_membership(&vk, &s, &proof).is_ok())
 }
 
-/// Write proofs of every kind of one crate, "whir", "beep", "membership" or "rvm".
+/// Write proofs of every kind of one crate, "whir", "beep", "membership" or "rvm", or of the bridges.
 pub fn prove(crate_name: &str, seed: u64) {
     let mut rng = Rng(seed ^ 0x636f_7265_73);
     entropy::stream(seed);
@@ -501,6 +506,7 @@ pub fn prove(crate_name: &str, seed: u64) {
         "whir" => prove_whir(&mut rng),
         "beep" => prove_beep(&mut rng),
         "rvm" => crate::rvm::proofs(&mut rng),
+        "bridges" => crate::bridges::proofs(&mut rng),
         _ => prove_membership(&mut rng),
     }
 }

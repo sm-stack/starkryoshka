@@ -25,6 +25,9 @@ pub fn Circuits.load() -> Circuits needs { std.sys.Fs } fails { gkr_keccak.Build
     Circuits { items: [gkr_keccak.shielded_spend(SPEND_DEPTH, .Keccak256)?, move chained, move signature] }
 }
 
+/// The circuit of a transfer.
+fn Circuits.transfer(c: Circuits) -> view gkr_keccak.Blueprint from { c } { c.items[0] }
+
 /// For records of other packages.
 pub fn Circuits.none() -> Circuits { Circuits { items: [] } }
 
@@ -97,7 +100,7 @@ priv fn evaluate(words: [u64], point: [leanvm_verifier.E]) -> leanvm_verifier.E 
     leanvm_verifier.multilinear_eval(table, point)?
 }
 
-priv fn secret(mut rng: interop.vectors.Rng, depth: u64) -> gkr_keccak.Secret {
+fn secret(mut rng: interop.vectors.Rng, depth: u64) -> gkr_keccak.Secret {
     let out = gkr_keccak.Secret { secret: rng.digest().bytes, siblings: [], path_bits: [] }
     for _ in 0..depth { out.siblings.push(rng.digest().bytes) }
     for _ in 0..depth { out.path_bits.push(rng.next() & 1 == 1) }
@@ -119,7 +122,7 @@ priv fn note(owner: [u64; 4], amount: u64, salt: [u64; 4]) -> [u64; 4] {
 }
 
 /// Inputs of a random transfer.
-priv fn transfer(mut rng: interop.vectors.Rng) -> (gkr_keccak.Inputs, Vec<u64>) {
+fn transfer(mut rng: interop.vectors.Rng) -> (gkr_keccak.Inputs, Vec<u64>) {
     let secret = four(mut rng)
     let salt = four(mut rng)
     let owner = sdk.common.keccak(sdk.common.joined([sdk.common.words(b"owner/v1")[..], secret[..]]))
@@ -154,8 +157,49 @@ pub fn prove(seed: u64, circuits: Circuits) -> str needs {
         suite<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut out, "rate4", mut rng, circuits)?
         suite<leanpcs.Poseidon2Goldilocks, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(mut out, "rate16", mut rng, circuits)?
         suite<leanpcs.Shake256_320, leanpcs.Keccak, [u8; 40]>(mut out, "shake", mut rng, circuits)?
+        graphs<leanpcs.Poseidon2Rate4>(mut out, "rate4", mut rng, circuits)?
+        graphs<leanpcs.Poseidon2Goldilocks>(mut out, "rate16", mut rng, circuits)?
     }
     out
+}
+
+/// Every cell of recorded verifications. Their graph is the program of a bridge, and depends on the order in which a verifier
+/// computes: paths with each batch size, then circuits with few and with many permutations.
+priv fn graphs<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    mut out: str, name: str, mut rng: interop.vectors.Rng, circuits: Circuits,
+) needs {
+    std.tasks.Tasks, std.sys.Fs, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, leanvm_verifier.Trace, std.sys.Random,
+} fails { gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError, std.sys.IoError, std.Malformed } {
+    for depth in [0u64, 1, 2, 6, 14, 30, 32] {
+        let w = secret(mut rng, depth)
+        let .Some(s) = gkr_keccak.GkrKeccakMembership.statement(mode(depth % 4 / 2), w) else { fail .InvalidCircuitShape }
+        let proof = gkr_keccak.prove<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, w)?
+        let g = std.sync.Mutex.new(leanvm_verifier.Graph.new(false))
+        let result = provide { leanvm_verifier.Trace.Record(g) } {
+            try gkr_keccak.verify<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, proof)
+        }
+        interop.leanvm.witness_lines(mut out, "gkr.$name.$depth", leanvm_verifier.Graph.finish(move g, result, false)?)
+    }
+    let (many, chained, end) = chain(13, rng.next())?
+    let (_, signature, signed) = standard_signature()?
+    let (spent, moved) = transfer(mut rng)
+    indexed_graph<H>(mut out, "gkr.$name.spend", circuits.items[0].clone(), spent, moved)?
+    indexed_graph<H>(mut out, "gkr.$name.sphincs", circuits.items[2].clone(), signature, signed)?
+    indexed_graph<H>(mut out, "gkr.$name.many", move many, chained, end)?
+}
+
+priv fn indexed_graph<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    mut out: str, name: str, move circuit: gkr_keccak.Blueprint, inputs: gkr_keccak.Inputs, public: [u64],
+) needs {
+    std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, leanvm_verifier.Trace, std.sys.Random,
+} fails { gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let key = circuit.preprocess<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+    let (vk, proof) = (key.vk(), key.prove_succinct<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(inputs, public)?)
+    let g = std.sync.Mutex.new(leanvm_verifier.Graph.new(true))
+    let result = provide { leanvm_verifier.Trace.Record(g) } {
+        try vk.verify_succinct<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(public, proof)
+    }
+    interop.leanvm.witness_lines(mut out, name, leanvm_verifier.Graph.finish(move g, result, false)?)
 }
 
 /// What a suite of the SDK gives for a circuit: the parts of a direct proof, and the encodings of a key and a proof.

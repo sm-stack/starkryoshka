@@ -1,0 +1,153 @@
+/// The verifier of the membership proof on leanPCS. It shares the arithmetic and the hash chips of leanVM. The fixed
+/// commitment binds the index, dimensions, query counts, work per round, transcript labels and the whole arithmetic graph.
+namespace rvm.leanpcs
+
+/// Encoding rate, which the schedule and the shape bind.
+@derive(Copy, Eq, Show)
+pub enum RateProfile {
+    /// Rate 1/16.
+    Rate16
+    /// Rate 1/4.
+    Rate4
+}
+
+/// The rate of a hash suite. Rejects a suite at another rate.
+pub fn RateProfile.of<H: leanpcs.HashSuite<S, R>, S, R>() -> RateProfile fails { rvm.RvmError } {
+    match leanpcs.HashSuite.log_inv_rate<H>() {
+        4 => .Rate16
+        2 => .Rate4
+        _ => fail .Statement
+    }
+}
+
+/// The AIR for the Poseidon2 membership application.
+@derive(Copy, Eq, Show)
+pub struct LeanPcsMembership { pub rate: RateProfile }
+
+impl rvm.late.Air for LeanPcsMembership {
+    fn zkvm_id(m: LeanPcsMembership) -> statement.ZkVmId { .LeanVm }
+    fn schedule(m: LeanPcsMembership) -> whir.WhirParams { if m.rate == .Rate16 { whir.DUAL_N25 } else { whir.DUAL_N26 } }
+    fn shape(m: LeanPcsMembership) -> Vec<u8> {
+        std.bytes.of_str(match m.rate {
+            .Rate16 => "LeanPcs/v1/membership-v5g/p2/r16f5/work17/no-retries/24x4"
+            .Rate4 => "LeanPcs/v1/membership-v5g/p2/r4f5/work17/no-retries/24x4"
+        })
+    }
+    fn evaluate(m: LeanPcsMembership, row: [field.Ef], r: rvm.late.Relation<field.Ef>) -> field.Ef {
+        rvm.leanvm.evaluate_row(row, r)
+    }
+    fn evaluate_cell(
+        m: LeanPcsMembership, mut c: rvm.Circuit, row: [rvm.Var], r: rvm.late.Relation<rvm.Var>,
+    ) -> rvm.Var { rvm.leanvm.binary_verifier(mut c, row, r) }
+}
+
+/// Trusted parameters of a membership circuit.
+struct Program {
+    rate: RateProfile
+    log_rows: u64
+    /// The transcript label up to the message.
+    label: Vec<u8>
+}
+
+/// Verify a client proof against a trusted index and record the verification. Index root and PIOP key take the places of
+/// guest root and IV. Rejects malformed statements and failed openings.
+pub fn record<
+    H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>
+        + membership.AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>,
+>(
+    vk: membership.VerifyingKey<transcript.poseidon2.Digest>, public: membership.Statement, proof: membership.Proof,
+) -> rvm.leanvm.Recorded<LeanPcsMembership> fails { rvm.RvmError } { record_as<H>(vk, public, proof, false)? }
+
+/// With `synthetic`, other values replace the sources. Such an execution has the same wiring and no proof.
+fn record_as<
+    H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>
+        + membership.AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>,
+>(
+    vk: membership.VerifyingKey<transcript.poseidon2.Digest>, public: membership.Statement, proof: membership.Proof, synthetic: bool,
+) -> rvm.leanvm.Recorded<LeanPcsMembership> fails { rvm.RvmError } {
+    let g = std.sync.Mutex.new(leanvm_verifier.Graph.new(false))
+    let result: Result<(), leanvm_verifier.VerifierError> = provide { leanvm_verifier.Trace.Record(g) } {
+        let done = try membership.verify<H, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(
+            vk, public, proof)
+        if done is .Ok(_) { .Ok(()) } else { .Err(.WhirShape) }
+    }
+    let w = leanvm_verifier.Graph.finish(move g, result, synthetic) catch { _ => fail .Relation }
+    recorded<H>(vk, public, move w)?
+}
+
+fn recorded<
+    H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>
+        + membership.AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>,
+>(
+    vk: membership.VerifyingKey<transcript.poseidon2.Digest>, public: membership.Statement, move w: leanvm_verifier.Witness,
+) -> rvm.leanvm.Recorded<LeanPcsMembership> fails { rvm.RvmError } {
+    let (rate, label) = (RateProfile.of<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?, membership.AppSuite.label<H>(vk.root, public))
+    label.truncate(label.len() - public.msg.len())
+    let air = LeanPcsMembership { rate }
+    let app = rvm.leanvm.App.LeanPcs(Program { rate, log_rows: vk.log_rows, label: move label })
+    let height = rvm.leanvm.height_of(rvm.late.Air.schedule(air))
+    rvm.leanvm.Recorded {
+        air, execution: rvm.leanvm.Execution { w: move w, app: move app, bytecode: vk.root, iv: public.piop, height, pvh: public.pvh() },
+    }
+}
+
+/// All three openings in the same graph as the reduction.
+fn emit(
+    mut b: rvm.leanvm.Builder, e: rvm.leanvm.Execution, app: Program,
+) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let (w, sources): (view leanvm_verifier.Witness, Vec<Vec<rvm.leanvm.Port>>) = (e.w, b.arithmetic(e.w))
+    // The limbs of a source are little-endian, the words of the statement big-endian.
+    let public = rvm.leanvm.Inputs.of(w, .Public)
+    for i in 0..4u64 {
+        let bytes = sources[public.take()?].clone()
+        bytes.reverse()
+        b.public_lane(i, bytes)
+    }
+    let roots = b.recorded_roots(w)
+    let (witness, table) = (roots.take()?, roots.take()?)
+    let index = b.fixed_root(e.bytecode)
+    // The prefix of the resolved claim is fixed. The five words after it are sources that the pin equations share.
+    let literals = b.prefix(app.label)
+    for root in [witness, table] { for half in root.halves { literals.push(half) } }
+    b.openings(app.rate, w, sources, move literals, mut roots, [
+        rvm.leanvm.Table { n: app.log_rows + 4, root: witness, paired: .None },
+        rvm.leanvm.Table { n: app.log_rows + 2, root: index, paired: .None },
+        rvm.leanvm.Table { n: app.log_rows + 6, root: table, paired: .None },
+    ])?
+}
+
+/// A client's proof with its statement and the index that it is for.
+pub struct Client {
+    pub vk: membership.VerifyingKey<transcript.poseidon2.Digest>
+    pub public: membership.Statement
+    pub proof: membership.Proof
+}
+
+/// Index root of the circuit of 2^18 rows and depth 0. It comes from the circuit's setup. Never read an index from a client.
+pub const INDEX_ROOT: [u8; 32] =
+    b"\x7f\x2d\x5f\xb3\x61\xf6\x1b\xdc\x1c\xe7\x23\x1e\x03\xad\x65\xbc\x40\xfe\xae\x67\xf8\x28\x61\x4a\xcb\xb4\x49\xab\x1d\x9d\x50\xd4"
+
+/// A client of [[INDEX_ROOT]]: the index, the message, the stream, then three openings after their lengths. Rejects
+/// malformed framing.
+pub fn Client.decode(bytes: [u8]) -> Client fails { rvm.RvmError } {
+    let stream = 2 * 32 + 5 * 24
+    if bytes.len() < 72 + stream { fail .Encoding }
+    if bytes[..32] != INDEX_ROOT { fail .Statement }
+    let .Some(root) = transcript.poseidon2.Digest.decode(INDEX_ROOT) else { fail .Encoding }
+    let msg: [u8; 40] = [0; 40]
+    for i in 0..40u64 { msg[i] = bytes[32 + i] }
+    let (openings, at): ([Vec<u8>; 3], u64) = ([[], [], []], 72 + stream)
+    for i in 0..3u64 {
+        if bytes.len() - at < 4 { fail .Encoding }
+        let len = std.bytes.load_u32_le(bytes, at).to_u64()
+        at += 4
+        if bytes.len() - at < len { fail .Encoding }
+        openings[i] = bytes[at..at + len].to_vec()
+        at += len
+    }
+    if at != bytes.len() { fail .Encoding }
+    Client {
+        vk: membership.VerifyingKey { root, log_rows: 18, depth: 0 }, public: membership.Statement { msg, piop: [0; 32] },
+        proof: membership.Proof { stream: bytes[72..72 + stream].to_vec(), openings: move openings },
+    }
+}

@@ -1,0 +1,441 @@
+/// Bridges of client proofs, and aggregates of them: vectors, and proofs for the other language. `rust/src/bridges.rs` has the
+/// same halves, and writes the same bytes.
+namespace interop.bridges
+
+/// The relation of every verifier with a bridge.
+@derive(Copy)
+priv enum App {
+    LeanVm(rvm.leanvm.LeanVm)
+    LeanPcs(rvm.leanpcs.LeanPcsMembership)
+    Gkr(rvm.gkr_keccak.GkrKeccakMembership)
+}
+
+priv const APPS: u64 = 7
+/// Added to the code of a relation for the same one with `rvm.late.MoreWork`.
+priv const MORE: u8 = 8
+
+priv fn App.of(code: u64) -> Option<App> {
+    match code {
+        0 => .Some(.LeanVm(rvm.leanvm.LeanVm {}))
+        1 => .Some(.LeanPcs(rvm.leanpcs.LeanPcsMembership { rate: .Rate16 }))
+        2 => .Some(.LeanPcs(rvm.leanpcs.LeanPcsMembership { rate: .Rate4 }))
+        3 => .Some(.Gkr(rvm.gkr_keccak.GkrKeccakMembership { rate: .Rate16, size: .N25 }))
+        4 => .Some(.Gkr(rvm.gkr_keccak.GkrKeccakMembership { rate: .Rate16, size: .N26 }))
+        5 => .Some(.Gkr(rvm.gkr_keccak.GkrKeccakMembership { rate: .Rate4, size: .N25 }))
+        6 => .Some(.Gkr(rvm.gkr_keccak.GkrKeccakMembership { rate: .Rate4, size: .N26 }))
+        _ => .None
+    }
+}
+
+impl rvm.late.Air for App {
+    fn zkvm_id(m: App) -> statement.ZkVmId { match m { .LeanVm(a) => a.zkvm_id(), .LeanPcs(a) => a.zkvm_id(), .Gkr(a) => a.zkvm_id() } }
+    fn schedule(m: App) -> whir.WhirParams { match m { .LeanVm(a) => a.schedule(), .LeanPcs(a) => a.schedule(), .Gkr(a) => a.schedule() } }
+    fn shape(m: App) -> Vec<u8> { match m { .LeanVm(a) => a.shape(), .LeanPcs(a) => a.shape(), .Gkr(a) => a.shape() } }
+    fn evaluate(m: App, row: [field.Ef], r: rvm.late.Relation<field.Ef>) -> field.Ef {
+        match m { .LeanVm(a) => a.evaluate(row, r), .LeanPcs(a) => a.evaluate(row, r), .Gkr(a) => a.evaluate(row, r) }
+    }
+    fn evaluate_cell(m: App, mut c: rvm.Circuit, row: [rvm.Var], r: rvm.late.Relation<rvm.Var>) -> rvm.Var {
+        match m {
+            .LeanVm(a) => a.evaluate_cell(mut c, row, r)
+            .LeanPcs(a) => a.evaluate_cell(mut c, row, r)
+            .Gkr(a) => a.evaluate_cell(mut c, row, r)
+        }
+    }
+}
+
+priv fn digests(list: [transcript.poseidon2.Digest]) -> Vec<u8> { interop.vectors.flatten_lanes(list) }
+
+/// Deterministic results: the programs and keys above every relation, and everything about both aggregates.
+pub fn vectors(mut out: str) needs { std.tasks.Tasks } fails { rvm.RvmError } {
+    let rng = interop.vectors.Rng { state: 0x62_7269_6467_65 }
+    let jobs: Vec<(u64, bool, rvm.late.Key)> = []
+    for i in 0..APPS {
+        let bytecode = rng.lanes()
+        let iv = rng.digest().bytes
+        let root = rng.lanes()
+        let key = rvm.late.Key { bytecode, iv, fixed: rvm.late.Commitment { root, first: rng.fp() } }
+        jobs.push((i, false, key))
+        jobs.push((i, true, key))
+    }
+    for made in std.tasks.par_map_dynamic(jobs, 1, { j => try job(j.0, j.1, j.2) }) {
+        match made {
+            .Ok(text) => out.push(text)
+            .Err(e) => fail e
+        }
+    }
+    machines(mut out, mut rng)?
+    leaves(mut out, mut rng)
+}
+
+priv fn job(i: u64, more: bool, key: rvm.late.Key) -> str fails { rvm.RvmError } {
+    let .Some(app) = App.of(i) else { fail .Statement }
+    if !more { return programs("bridge.$i", app, key, true)? }
+    let .Some(air) = rvm.late.MoreWork.new(app) else { fail .Statement }
+    programs("bridge.$i.more", air, key, false)?
+}
+
+/// Key and program of the first proof, the programs of a leaf of four, and with `both` the two bridges with the machines
+/// above them.
+priv fn programs<A: rvm.late.Air>(name: str, air: A, key: rvm.late.Key, both: bool) -> str fails { rvm.RvmError } {
+    let (out, vk) = ("", key.vk(air)?)
+    let all = vk[..].to_vec()
+    all.push_bytes(key.program(air)?.encode())
+    interop.vectors.line(mut out, name, all)
+    let four: Vec<u8> = match try rvm.aggregate.leaf_programs4(air, key) {
+        .Ok(p) => digests(p)
+        .Err(_) => [0]
+    }
+    if (four.len() == 1) == rvm.aggregate.Aggregate4.admits(air) { fail .Relation }
+    interop.vectors.line(mut out, "$name.leaf4", four)
+    if !both { return out }
+    let public = statement.PublicInputs { zkvm_id: air.zkvm_id(), program_vkey: vk, public_values_hash: [0; 32] }
+    for (kind, policy, above) in [
+        ("single", rvm.Policy.BRIDGE_N22, rvm.Policy.SHRINK_N20), ("aggregate", rvm.Policy.AGG_BRIDGE_N22, rvm.Policy.AGG_SHRINK_N20),
+    ] {
+        let (_, circuit) = rvm.recursion.late.bridge(air, key, public, .None)?
+        let f = rvm.recursion.complete(policy, circuit)?
+        let inner = rvm.Key { policy, layout: f.layout, program: f.program_digest() }
+        let shrink = rvm.recursion.shrink_key(above, inner)?
+        if shrink.layout != rvm.Layout.SHRINK_N20 { fail .Relation }
+        let all = interop.rvm.sizes(inner.layout)
+        all.push_bytes(digests([inner.program, shrink.program]))
+        interop.vectors.line(mut out, "$name.$kind", all)
+    }
+    out
+}
+
+/// Keys, selectors and constraints of both aggregates.
+priv fn machines(mut out: str, mut rng: interop.vectors.Rng) fails { rvm.RvmError } {
+    interop.vectors.line(mut out, "aggregate.leaf", digests([rvm.aggregate.AGG_SHRINK_PROGRAM, rvm.aggregate.AGG_SHRINK_N26_PROGRAM]))
+    machine(
+        mut out, "aggregate", rvm.aggregate.key()?, rvm.aggregate.Aggregate.KEY, rvm.aggregate.Aggregate.SHRINK_PROGRAM, mut rng)?
+    machine(
+        mut out, "aggregate4", rvm.aggregate.key4()?, rvm.aggregate.Aggregate4.KEY, rvm.aggregate.Aggregate4.SHRINK_PROGRAM, mut rng)?
+}
+
+priv fn machine<M: rvm.Air + std.Copy>(
+    mut out: str, name: str, compiled: rvm.Key<M>, registered: rvm.Key<M>, shrink: transcript.poseidon2.Digest,
+    mut rng: interop.vectors.Rng,
+) fails { rvm.RvmError } {
+    // The registered constants and what the compiler gives, separately.
+    let above = rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, compiled)?.program
+    for (kind, key, program) in [("registered", registered, shrink), ("compiled", compiled, above)] {
+        let all = key.layout.id()
+        all.push_bytes(digests([key.program, program, key.description()?]))
+        interop.vectors.line(mut out, "$name.$kind", all)
+    }
+    let (layout, height) = (registered.layout, 1u64 << registered.layout.row_log())
+    let rows = Vec.with_capacity<field.Ef>(24 * height)
+    for r in 0..height { for x in layout.selectors_at_row(r) { rows.push(x) } }
+    interop.vectors.hashed(mut out, "$name.selectors", interop.vectors.encode(rows))
+    let all: Vec<field.Ef> = []
+    for _ in 0..16u64 {
+        for x in layout.selectors_at_point(rng.cubics(layout.row_log())) { all.push(x) }
+        let (v, s) = (rng.cubics(126), [field.Ef.ZERO; 24])
+        let row = rvm.Row { main: v[..64], next: v[64..84], sum: v[84..87], pairs: v[87..123], sum_next: v[123..] }
+        for i in 0..24u64 { s[i] = rng.ef() }
+        let public = [field.Ef.ZERO; 9]
+        for i in 0..9u64 { public[i] = field.Ef.from_base(rng.fp()) }
+        let (program, bus) = (rng.lanes(), [field.Ef.ZERO; 2])
+        for i in 0..2u64 { bus[i] = rng.ef() }
+        let .Some(r) = rvm.bind(layout, rvm.lift(program), public, bus, rng.ef()) else { fail .Relation }
+        all.push(r.public)
+        let terms = layout.terms(row, s, r)
+        for x in terms.num { all.push(x) }
+        for x in terms.den { all.push(x) }
+        all.push(layout.constraints(row, s, r, .None))
+    }
+    interop.vectors.hashed(mut out, "$name.relation", interop.vectors.encode(all))
+}
+
+/// Commitments to random batches, with the statements of both aggregates and of the L1 verifier.
+priv fn leaves(mut out: str, mut rng: interop.vectors.Rng) {
+    let ids: [statement.ZkVmId; 5] = [.Zisk, .Sp1, .Airbender, .LeanVm, .Aggregate]
+    for i in 0..8u64 {
+        let batch: Vec<rvm.aggregate.AggregateLeaf> = []
+        for _ in 0..4u64 {
+            let zkvm_id = ids[rng.next() % (if i == 7 { 5 } else { 4 })]
+            let program_vkey = rng.digest().bytes
+            let public = statement.PublicInputs { zkvm_id, program_vkey, public_values_hash: rng.digest().bytes }
+            batch.push(rvm.aggregate.AggregateLeaf.new(rng.lanes(), public))
+        }
+        let all: Vec<u8> = []
+        for n in 0..=4u64 { all.push_bytes((try rvm.aggregate.aggregate_public_hash(batch[..n])).ok() ?? [0u8; 32]) }
+        let (two, four) = ([batch[0], batch[1]], [batch[0], batch[1], batch[2], batch[3]])
+        statement_of(mut all, try rvm.aggregate.Aggregate.statement(two))
+        statement_of(mut all, try rvm.aggregate.Aggregate.l1_statement(two))
+        statement_of(mut all, try rvm.aggregate.Aggregate4.statement(four))
+        statement_of(mut all, try rvm.aggregate.Aggregate4.l1_statement(four))
+        interop.vectors.hashed(mut out, "aggregate.leaves.$i", all)
+    }
+}
+
+priv fn statement_of(mut out: Vec<u8>, s: Result<statement.PublicInputs, rvm.RvmError>) {
+    match s {
+        .Ok(public) => out.push_bytes(interop.rvm.statement_bytes(public))
+        .Err(_) => out.push(0)
+    }
+}
+
+/// The child of an aggregate behind a normalized proof.
+priv fn child(w: interop.machine.Wrapped) -> rvm.aggregate.Child {
+    rvm.aggregate.Child { program: w.key.program, public: w.public.clone(), proof: rvm.recursion.ProofReader.new(w.bytes) }
+}
+
+priv fn batch_bytes(children: [view interop.machine.Wrapped]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for w in children { out.push_bytes(leaf_bytes(rvm.aggregate.AggregateLeaf.new(w.key.program, w.public))) }
+    out
+}
+
+fn leaf_bytes(l: rvm.aggregate.AggregateLeaf) -> Vec<u8> {
+    interop.rvm.statement_bytes(statement.PublicInputs {
+        zkvm_id: l.zkvm_id, program_vkey: l.chain_vkey, public_values_hash: l.public_values_hash,
+    })
+}
+
+/// Proofs of each bridge, and of both aggregates up to the fixed core of the L1 verifier.
+pub fn proofs(mut out: str, mut rng: interop.vectors.Rng) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
+    leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails {
+    rvm.RvmError, beep.Error, membership.Error, gkr_keccak.ProverError, gkr_keccak.BuildError, leanvm_verifier.VerifierError,
+    std.sys.IoError, std.Malformed,
+} {
+    provide { rvm.Accelerator.Cpu, leanvm_verifier.Trace.Off } {
+        let circuits = interop.client.Circuits.load()?
+        let one = leanvm_leaf(mut out, mut rng)?
+        let two = leanpcs_leaf(mut out, mut rng)?
+        let three = gkr_leaf(mut out, mut rng, circuits)?
+        programs_of(mut out, mut rng, circuits)?
+        aggregates(mut out, one, two, three)?
+    }
+}
+
+priv fn aggregates(
+    mut out: str, one: interop.machine.Wrapped, two: interop.machine.Wrapped, three: interop.machine.Wrapped,
+) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
+    rvm.Accelerator,
+} fails { rvm.RvmError, beep.Error } {
+    let (claim, m) = rvm.aggregate.aggregate([child(one), child(two)])?
+    let proof = rvm.prove(rvm.aggregate.Aggregate.KEY, claim, m.trace())?
+    top(mut out, batch_bytes([one, two]), rvm.aggregate.Aggregate.KEY, claim, proof)?
+    let (claim, m) = rvm.aggregate.aggregate4([child(three), child(one), child(two), child(three)])?
+    let proof = rvm.prove(rvm.aggregate.Aggregate4.KEY, claim, m.trace())?
+    top(mut out, batch_bytes([three, one, two, three]), rvm.aggregate.Aggregate4.KEY, claim, proof)?
+}
+
+/// One of the two aggregate proofs from upstream, with an opening of the guest's program.
+priv fn leanvm_leaf(mut out: str, mut rng: interop.vectors.Rng) -> interop.machine.Wrapped needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+    leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, leanvm_verifier.Trace,
+} fails { rvm.RvmError, leanvm_verifier.VerifierError, std.sys.IoError } {
+    let rvm.leanvm.Opened { execution, opening } = upstream(if rng.next() % 2 == 0 { "leanvm" } else { "leanvm_second" })?
+    interop.vectors.hashed(mut out, "bridge.opening", opening)
+    first(mut out, 0, rvm.leanvm.LeanVm {}, execution)?
+}
+
+/// The guest's words are not needed after the opening.
+fn upstream(file: str) -> rvm.leanvm.Opened needs {
+    std.tasks.Tasks, std.sys.Fs, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder, leanvm_verifier.Trace,
+} fails { rvm.RvmError, leanvm_verifier.VerifierError, std.sys.IoError } {
+    let .Some(words) = leanvm_verifier.guest_words(leanvm_verifier.fixture("guest.zz")?) else {
+        fail leanvm_verifier.VerifierError.BytecodeShape
+    }
+    let guest = leanvm_verifier.Guest.new(move words, leanvm_verifier.guest_iv()?)?
+    let (proof, claims) = (leanvm_verifier.fixture("$file.proof")?, leanvm_verifier.claims_of("$file.claims")?)
+    rvm.leanvm.Execution.with_guest(proof, claims, guest)?
+}
+
+/// A membership with its commitments at rate 1/16.
+priv fn leanpcs_leaf(mut out: str, mut rng: interop.vectors.Rng) -> interop.machine.Wrapped needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+    leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, membership.Error } {
+    let made = member<leanpcs.Poseidon2Goldilocks>(mut rng)?
+    first(mut out, 1, made.air, made.execution)?
+}
+
+priv fn member<
+    H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>
+        + membership.AppSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>,
+>(mut rng: interop.vectors.Rng) -> rvm.leanvm.Recorded<rvm.leanpcs.LeanPcsMembership> needs {
+    std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, membership.Error } {
+    let masks = std.sync.Shared.new_atomic(rng.next())
+    defer masks.release_atomic()
+    let secret = interop.cores.secret(mut rng, 0)
+    let s = interop.cores.statement(mut rng, secret)
+    provide { interop.cores.Stream(masks), leanvm_verifier.Trace.Off } {
+        let index = membership.Index.new<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(18, 0)?
+        let proof = membership.prove<H, leanvm_verifier.Sponge, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(index, s, secret)?
+        rvm.leanpcs.record<H>(index.verifying_key(), s, proof)?
+    }
+}
+
+/// An indexed transfer at rate 1/4 for contracts that hash its public words, with the work for a batch of four.
+priv fn gkr_leaf(mut out: str, mut rng: interop.vectors.Rng, circuits: interop.client.Circuits) -> interop.machine.Wrapped needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+    leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let made = blueprint<leanpcs.Poseidon2Rate4>(mut rng, circuits, .Keccak256)?
+    let .Some(air) = rvm.late.MoreWork.new(made.air) else { fail rvm.RvmError.Statement }
+    first(mut out, MORE + 5, air, made.execution)?
+}
+
+priv fn blueprint<H: leanpcs.HashSuite<leanvm_verifier.Sponge, transcript.poseidon2.Digest>>(
+    mut rng: interop.vectors.Rng, circuits: interop.client.Circuits, hash: rvm.gkr_keccak.PublicHash,
+) -> rvm.leanvm.Recorded<rvm.gkr_keccak.GkrKeccakMembership> needs {
+    std.tasks.Tasks, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.ProverError, leanvm_verifier.VerifierError } {
+    let seed = rng.next()
+    let (inputs, public) = interop.client.transfer(mut rng)
+    provide { interop.client.Seeded(seed), leanvm_verifier.Trace.Off } {
+        let circuit: gkr_keccak.Blueprint = circuits.transfer().to_owned()
+        let key = circuit.preprocess<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>()?
+        let proof = key.prove_succinct<H, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(inputs, public)?
+        rvm.gkr_keccak.record_blueprint<H>(key.vk(), public, proof, hash, .None)?
+    }
+}
+
+/// Prove the first machine, its bridge and the normalized one.
+priv fn first<A: rvm.late.Air + std.Copy + std.Shareable>(
+    mut out: str, code: u8, air: A, e: rvm.leanvm.Execution,
+) -> interop.machine.Wrapped needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError } {
+    let (key, public, bytes) = prove_first(mut out, air, e)?
+    interop.exchange.record(mut out, "bridge.first", [[code], interop.rvm.statement_bytes(public), interop.rvm.late_bytes(key), bytes])
+    let (public, circuit) = rvm.recursion.late.bridge(air, key, public, .Some(bytes))?
+    let policy = rvm.Policy.AGG_BRIDGE_N22
+    let f = rvm.recursion.complete(policy, circuit)?
+    let key = rvm.Key { policy, layout: f.layout, program: f.program_digest() }
+    let bytes = rvm.prove(key, public, f.trace())?
+    interop.rvm.generic_record(mut out, "agg_bridge", key, public, bytes)
+    let s = interop.machine.wrap(rvm.Policy.AGG_SHRINK_N20, interop.machine.Wrapped { key, public, bytes: move bytes })?
+    let bytes = rvm.prove(s.key, s.public, s.trace)?
+    interop.rvm.generic_record(mut out, "agg_shrink", s.key, s.public, bytes)
+    interop.machine.Wrapped { key: s.key, public: s.public.clone(), bytes: move bytes }
+}
+
+priv fn prove_first<A: rvm.late.Air + std.Copy + std.Shareable>(
+    mut out: str, air: A, e: rvm.leanvm.Execution,
+) -> (rvm.late.Key, statement.PublicInputs, Vec<u8>) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, transcript.Phases, whir.Accelerator, rvm.Accelerator,
+} fails { rvm.RvmError } {
+    provide { rvm.leanvm.Prover(e) } {
+        let rvm.late.BaseTables { fixed, rows, wiring, .. } = rvm.late.Prover.base(.None)?
+        interop.vectors.line(mut out, "bridge.rows", interop.rvm.words([rows]))
+        let handle = rvm.late.FixedCommitment.new(air, move fixed, wiring)?
+        defer handle.release()
+        let key = e.key(handle.commitment())
+        let public = statement.PublicInputs { zkvm_id: air.zkvm_id(), program_vkey: key.vk(air)?, public_values_hash: e.pvh }
+        let bytes = rvm.late.prove_with_fixed(air, key, public, handle)?
+        (key, public, move bytes)
+    }
+}
+
+/// Registered keys of the other client programs. Those of circuits do not depend on the proof. The last program, a membership, also
+/// has the caller's address.
+fn programs_of(mut out: str, mut rng: interop.vectors.Rng, circuits: interop.client.Circuits) needs {
+    std.tasks.Tasks, std.sys.Fs, whir.Accelerator, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
+} fails { rvm.RvmError, gkr_keccak.ProverError, membership.Error, leanvm_verifier.VerifierError } {
+    let secret = interop.client.secret(mut rng, 5)
+    let .Some(s) = gkr_keccak.GkrKeccakMembership.statement(.Shake256_320, secret) else { fail rvm.RvmError.Statement }
+    let made = provide { interop.client.Seeded(rng.next()), leanvm_verifier.Trace.Off } {
+        let proof = gkr_keccak.prove<leanpcs.Poseidon2Rate4, leanvm_verifier.Sponge, transcript.poseidon2.Digest>(s, secret)?
+        rvm.gkr_keccak.record<leanpcs.Poseidon2Rate4>(s, proof)?
+    }
+    registered(mut out, "direct4", made)?
+    registered(mut out, "indexed16", blueprint<leanpcs.Poseidon2Goldilocks>(mut rng, circuits, .Poseidon2)?)?
+    registered(mut out, "indexed16.keccak", blueprint<leanpcs.Poseidon2Goldilocks>(mut rng, circuits, .Keccak256)?)?
+    registered(mut out, "indexed4", blueprint<leanpcs.Poseidon2Rate4>(mut rng, circuits, .Poseidon2)?)?
+    registered(mut out, "membership4", member<leanpcs.Poseidon2Rate4>(mut rng)?)?
+}
+
+priv fn registered<A: rvm.late.Air>(
+    mut out: str, name: str, made: rvm.leanvm.Recorded<A>,
+) needs { std.tasks.Tasks, std.sys.Fs, whir.Accelerator } fails { rvm.RvmError } {
+    provide { rvm.leanvm.Prover(made.execution) } {
+        let base = rvm.late.Prover.base(.None)?
+        let key = made.execution.key(rvm.late.fixed_commitment(made.air, base.fixed)?)
+        let all = interop.rvm.words([base.rows])
+        all.push_bytes(interop.rvm.late_bytes(key))
+        all.push_bytes(key.vk(made.air)?)
+        interop.vectors.line(mut out, "bridge.key.$name", all)
+    }
+}
+
+/// Record the proof of an aggregate, and go on with the machine above it and the fixed core.
+priv fn top<M: rvm.Air + std.Copy + std.Eq + std.Shareable>(
+    mut out: str, batch: [u8], key: rvm.Key<M>, claim: statement.PublicInputs, proof: [u8],
+) needs {
+    std.tasks.Tasks, std.sys.Random, std.sys.Fs, transcript.Grinder, transcript.Phases, whir.Accelerator, beep.Domains, beep.Encoder,
+    rvm.Accelerator,
+} fails { rvm.RvmError, beep.Error } {
+    interop.exchange.record(mut out, "bridge.aggregate", [batch, proof])
+    let reader = rvm.recursion.ProofReader.new(proof)
+    let (outer, circuit) = rvm.recursion.shrink(key, claim, mut reader)?
+    let f = rvm.recursion.complete(rvm.Policy.SHRINK_N20, circuit)?
+    let above = rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: f.layout, program: f.program_digest() }
+    let bytes = rvm.prove(above, outer, f.trace())?
+    interop.exchange.record(mut out, "bridge.normalized", [batch, bytes])
+    let (public, table) = rvm.fixed.materialize(above.program, outer, bytes)?
+    interop.vectors.hashed(mut out, "bridge.core", interop.vectors.encode(table))
+    interop.exchange.record(mut out, "bridge.l1", [batch, interop.rvm.prove_core(public, move table)?])
+}
+
+/// Whether a record of this module holds. None for a malformed one.
+pub fn holds(kind: str, f: [Vec<u8>]) -> Option<bool> {
+    let level = std.text.split(kind, ".")[1]
+    match (level, f.len()) {
+        ("first", 4) => {
+            if f[0].len() != 1 { return .None }
+            let (code, app) = (f[0][0], App.of((f[0][0] % MORE).to_u64())?)
+            let (public, key) = (interop.rvm.read_statement(f[1])?, interop.rvm.read_late_key(f[2])?)
+            match code / MORE {
+                0 => .Some((try rvm.late.verify(app, key, public, f[3])).is_ok())
+                1 => .Some((try rvm.late.verify(rvm.late.MoreWork.new(app)?, key, public, f[3])).is_ok())
+                _ => .None
+            }
+        }
+        (_, 2) => {
+            if f[0].len() % 65 != 0 { return .None }
+            let batch: Vec<rvm.aggregate.AggregateLeaf> = []
+            for i in 0..f[0].len() / 65 {
+                let s = interop.rvm.read_statement(f[0][65 * i..65 * (i + 1)])?
+                batch.push(rvm.aggregate.AggregateLeaf {
+                    zkvm_id: s.zkvm_id, chain_vkey: s.program_vkey, public_values_hash: s.public_values_hash,
+                })
+            }
+            if batch.len() == 2 {
+                let two = [batch[0], batch[1]]
+                let claim = (try rvm.aggregate.Aggregate.statement(two)).ok()?
+                let l1 = (try rvm.aggregate.Aggregate.l1_statement(two)).ok()?
+                return top_holds(level, rvm.aggregate.Aggregate.KEY, rvm.aggregate.Aggregate.SHRINK_PROGRAM, claim, l1, f[1])
+            }
+            if batch.len() != 4 { return .None }
+            let four = [batch[0], batch[1], batch[2], batch[3]]
+            let claim = (try rvm.aggregate.Aggregate4.statement(four)).ok()?
+            let l1 = (try rvm.aggregate.Aggregate4.l1_statement(four)).ok()?
+            top_holds(level, rvm.aggregate.Aggregate4.KEY, rvm.aggregate.Aggregate4.SHRINK_PROGRAM, claim, l1, f[1])
+        }
+        _ => .None
+    }
+}
+
+priv fn top_holds<M: rvm.Air + std.Copy>(
+    level: str, key: rvm.Key<M>, program: transcript.poseidon2.Digest, claim: statement.PublicInputs, l1: statement.PublicInputs,
+    proof: [u8],
+) -> Option<bool> {
+    match level {
+        "aggregate" => .Some((try rvm.verify(key, claim, proof)).is_ok())
+        "normalized" => {
+            let above = rvm.Key { policy: rvm.Policy.SHRINK_N20, layout: rvm.Layout.SHRINK_N20, program }
+            .Some((try rvm.verify(above, rvm.recursion.outer_statement(key, claim), proof)).is_ok())
+        }
+        "l1" => interop.rvm.core_holds(l1, proof)
+        _ => .None
+    }
+}

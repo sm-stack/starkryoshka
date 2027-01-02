@@ -1,0 +1,132 @@
+/// The bridges and both aggregates against what the Rust crates have checked in. `check.sh` compares fresh proofs of them.
+namespace interop.tests
+
+/// One chain of the L1 verifier's fixtures as records, and the input of its fixed core.
+struct Chain { records: str, program: transcript.poseidon2.Digest, public: statement.PublicInputs, l1: statement.PublicInputs }
+
+fn pinned_statement(name: str) -> statement.PublicInputs needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } {
+    let .Some(s) = interop.rvm.read_statement(interop.bridge_bench.fixture("$name.statement")?) else { fail .Encoding }
+    s
+}
+
+/// A client's first proof, its bridge, the machine above that, and the fixed core if it is checked in.
+fn client_chain<A: rvm.late.Air + std.Copy>(
+    name: str, code: u8, made: rvm.leanvm.Recorded<A>, core: bool,
+) -> Chain needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } {
+    let (out, file): (str, Vec<u8>) = ("", interop.bridge_bench.fixture("$name.n25")?)
+    let (key, public) = interop.bridge_bench.registration(name, made.execution)?
+    interop.exchange.record(mut out, "bridge.first", [[code], interop.rvm.statement_bytes(public), interop.rvm.late_bytes(key), file])
+    let (outer, circuit) = rvm.recursion.late.bridge(made.air, key, public, .None)?
+    let f = rvm.recursion.complete(rvm.Policy.BRIDGE_N22, circuit)?
+    let bridge = rvm.Key { policy: rvm.Policy.BRIDGE_N22, layout: f.layout, program: f.program_digest() }
+    interop.rvm.generic_record(mut out, "adapter", bridge, outer, interop.bridge_bench.fixture("$name.n22")?)
+    let (shrink, above) = (rvm.recursion.shrink_key(rvm.Policy.SHRINK_N20, bridge)?, rvm.recursion.outer_statement(bridge, outer))
+    interop.rvm.generic_record(mut out, "shrink", shrink, above, interop.bridge_bench.fixture("$name.n20")?)
+    let l1 = pinned_statement(name)?
+    if core {
+        interop.exchange.record(mut out, "rvm.fixed", [interop.rvm.statement_bytes(l1), interop.bridge_bench.fixture("$name.n19")?])
+    }
+    Chain { records: move out, program: shrink.program, public: above, l1 }
+}
+
+/// An aggregate, the machine above it and the fixed core. The leaves of the batch stand for every statement.
+fn aggregate_chain<M: rvm.Air + std.Copy>(
+    name: str, proofs: [str], key: rvm.Key<M>, program: transcript.poseidon2.Digest,
+) -> Chain needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rvm.RvmError } {
+    let (out, batch, leaves): (str, Vec<u8>, Vec<rvm.aggregate.AggregateLeaf>) = ("", [], [])
+    for c in interop.bridge_bench.children("$name.json", proofs)? { leaves.push(rvm.aggregate.AggregateLeaf.new(c.program, c.public)) }
+    for l in leaves { batch.push_bytes(interop.bridges.leaf_bytes(l)) }
+    for (kind, level) in [("aggregate", "n22"), ("normalized", "n20"), ("l1", "n19")] {
+        interop.exchange.record(mut out, "bridge.$kind", [batch, interop.bridge_bench.fixture("$name.$level")?])
+    }
+    let claim = statement.PublicInputs {
+        zkvm_id: .Aggregate, program_vkey: rvm.aggregate.AGGREGATE_VKEY_V1,
+        public_values_hash: rvm.aggregate.aggregate_public_hash(leaves)?,
+    }
+    Chain { records: move out, program, public: rvm.recursion.outer_statement(key, claim), l1: pinned_statement(name)? }
+}
+
+fn membership_chain() -> Chain needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } {
+    let c = rvm.leanpcs.Client.decode(interop.bridge_bench.fixture("leanpcs.client")?)?
+    client_chain("leanpcs", 1, rvm.leanpcs.record<leanpcs.Poseidon2Goldilocks>(c.vk, c.public, c.proof)?, true)?
+}
+
+fn path_chain() -> Chain needs { std.sys.Fs } fails { std.sys.IoError, rvm.RvmError } {
+    let c = rvm.gkr_keccak.Client.decode(interop.bridge_bench.fixture("gkr_keccak.client")?)?
+    client_chain("gkr_keccak", 3, rvm.gkr_keccak.record<leanpcs.Poseidon2Goldilocks>(c.public, c.proof)?, true)?
+}
+
+fn pair_chain() -> Chain needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rvm.RvmError } {
+    aggregate_chain("aggregate", ["aggregate_leanvm.n20", "aggregate_gkr_keccak.n20"],
+        rvm.aggregate.Aggregate.KEY, rvm.aggregate.Aggregate.SHRINK_PROGRAM)?
+}
+
+fn four_chain() -> Chain needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rvm.RvmError } {
+    aggregate_chain("aggregate4", [
+        "aggregate_leanvm.n20", "aggregate4_gkr_keccak.n20", "aggregate4_gkr_keccak.n20", "aggregate_leanvm.n20",
+    ], rvm.aggregate.Aggregate4.KEY, rvm.aggregate.Aggregate4.SHRINK_PROGRAM)?
+}
+
+fn tally_of(records: str) -> interop.exchange.Tally needs { std.tasks.Tasks } fails { interop.exchange.Refusal } {
+    interop.exchange.verify(records, interop.leanvm.Guest.none(), interop.client.Circuits.none())?
+}
+
+fn circuit_keys(text: str) -> str {
+    let out = ""
+    for line in std.text.lines(text) {
+        if line.starts_with("bridge.key.") && !line.starts_with("bridge.key.membership") { out.push("$line\n") }
+    }
+    out
+}
+
+@timeout(ms: 240000)
+test "pinned bridges from Rust verify and tampered copies do not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = client_chain("leanvm", 0, interop.bridge_bench.upstream()?.record()?, false)?.records
+        all.push(membership_chain()?.records)
+        all.push(path_chain()?.records)
+        assert tally_of(all)? == interop.exchange.Tally { records: 11, tampered: 1810 }
+    }
+}
+
+@timeout(ms: 240000)
+test "pinned aggregates from Rust verify and tampered copies do not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = pair_chain()?.records
+        all.push(four_chain()?.records)
+        assert tally_of(all)? == interop.exchange.Tally { records: 6, tampered: 696 }
+    }
+}
+
+// The tests of `rvm` reproduce the proofs below it.
+@timeout(ms: 1800000)
+@tag("slow")
+test "the fixed core of every pinned chain is reproduced" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, transcript.Grinder.Cpu, transcript.Phases.Off, beep.Domains.Hashed, beep.Encoder.Cpu,
+        rvm.Accelerator.Cpu,
+    } {
+        for (name, c) in [
+            ("leanpcs", membership_chain()?), ("gkr_keccak", path_chain()?), ("aggregate", pair_chain()?), ("aggregate4", four_chain()?),
+        ] {
+            let (public, table) = rvm.fixed.materialize(c.program, c.public, interop.bridge_bench.fixture("$name.n20")?)?
+            assert public == c.l1
+            assert interop.rvm.prove_core(public, move table)? == interop.bridge_bench.fixture("$name.n19")?
+        }
+    }
+}
+
+// The fixture has other clients of the same circuits. The path in it has another depth, mode and rate than the pinned one. The
+// fifth key is that of a membership. It contains the address of the caller, so only `check.sh` can compare it.
+@timeout(ms: 900000)
+test "keys of bridges equal the output of Rust for every client" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, whir.Accelerator.Cpu, leanvm_verifier.Accelerator.Cpu, leanvm_verifier.NonceFinder.Cpu,
+    } {
+        let want = circuit_keys(std.sys.Fs.read_text("interop/fixtures/bridges_proofs.txt")?)
+        assert std.text.lines(want).len() == 4
+        let (out, rng) = ("", interop.vectors.Rng { state: 77 })
+        interop.bridges.programs_of(mut out, mut rng, interop.client.Circuits.load()?)?
+        same(circuit_keys(interop.client.digests(out)), want)
+    }
+}

@@ -1,0 +1,538 @@
+/// AIR of the leanVM verifier. The fixed table is an instruction stream, and its commitment belongs to the verification key.
+/// The same evaluator runs on values and in the n22 circuit. The bridges of leanPCS and of the Keccak GKR share it.
+///
+/// As in [[rvm.Air]], the order of the operations fixes the digest of the circuit.
+namespace rvm.leanvm
+
+// Fixed columns 0..16 are bus addresses and 16..32 their signed counts. 32..40 hold instruction parameters, 40..64 selectors.
+// Arithmetic and wiring instructions reuse unused ports for node and edge metadata.
+const BITS: u64 = 40
+const SOURCE: u64 = 41
+const NODE: u64 = 42
+const RANGE: u64 = 43
+const WIRE: u64 = 44
+const ADVANCE: u64 = 45
+const END: u64 = 46
+const START: u64 = 47
+const P2: u64 = 48
+const FIXED: u64 = 51
+const PARITY: u64 = 52
+const THETA: u64 = 53
+const ROTATE: u64 = 54
+const CHI: u64 = 55
+const SUB: u64 = 56
+const CANON: u64 = 57
+const WORK: u64 = 58
+const PACK: u64 = 59
+const ADD: u64 = 60
+const ROUTE: u64 = 61
+const PUBLIC: u64 = 62
+const FIRST: u64 = 63
+/// Distance between the addresses of a cell's value and of its weight.
+const WEIGHT: u64 = 1 << 22
+const BIAS: u64 = 4096
+
+/// Registered leanVM shape. The key additionally binds the bytecode, guest IV, fixed table and outer commitment schedule.
+@derive(Copy, Eq, Show)
+pub struct LeanVm {}
+
+/// [[rvm.late.Key.vk]] hashes this exact tag.
+const SHAPE: str =
+    "CaseA/v2/18,69915,54276,20476,47896,1444,3662,4/xmss4/sphincs1/da1/bc23/56,32,23,18/66,38,26,21/work17/no-retries/24x4"
+
+impl rvm.late.Air for LeanVm {
+    fn zkvm_id(m: LeanVm) -> statement.ZkVmId { .LeanVm }
+    fn schedule(m: LeanVm) -> whir.WhirParams { whir.DUAL_N25 }
+    fn shape(m: LeanVm) -> Vec<u8> { std.bytes.of_str(SHAPE) }
+    fn evaluate(m: LeanVm, row: [field.Ef], r: rvm.late.Relation<field.Ef>) -> field.Ef { evaluate_row(row, r) }
+    fn evaluate_cell(m: LeanVm, mut c: rvm.Circuit, row: [rvm.Var], r: rvm.late.Relation<rvm.Var>) -> rvm.Var {
+        binary_verifier(mut c, row, r)
+    }
+}
+
+/// [[binary_verifier]] on values.
+fn evaluate_row(row: [field.Ef], r: rvm.late.Relation<field.Ef>) -> field.Ef {
+    let a = rvm.Native {}
+    binary_verifier(mut a, row, r)
+}
+
+@inline(always)
+fn k<V: std.Copy, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, x: u64) -> V { a.base(field.Fp.from_u64(x)) }
+
+/// An extension element from its three limbs.
+@inline(always)
+fn triple<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, v: [V]) -> V {
+    let u = a.constant(rvm.U)
+    let u2 = a.constant(rvm.U2)
+    a.dot([(u, v[1]), (u2, v[2])], v[0])
+}
+
+/// The number with these bits, the lowest first.
+fn binary<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, v: [V]) -> V {
+    let acc = k(mut a, 0)
+    for i in 0..v.len() {
+        let two = k(mut a, 2)
+        acc = a.fma(two, acc, v[v.len() - 1 - i])
+    }
+    acc
+}
+
+@inline(always)
+fn xor<V: std.Copy, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, x: V, y: V) -> V {
+    let two = k(mut a, 2)
+    let twice = a.mul(two, x)
+    let both = a.mul(twice, y)
+    let rest = a.sub(y, both)
+    a.add(x, rest)
+}
+
+/// `x^(2^n)`.
+fn pow2<V: std.Copy, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, x: V, n: u64) -> V {
+    let y = x.clone()
+    for _ in 0..n { y = a.mul(y, y) }
+    y
+}
+
+/// The lookup sums of one row on the columns `table`, whose triples start at `start`. Each pair of terms uses one extension
+/// cell, which the cross-multiplied fractions determine. The sum starts at zero and has a zero next opening at the last row.
+fn bus<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, alpha: V, terms: [(V, V)], table: [V], start: u64, enable: V, first: V,
+) -> V {
+    let value = k(mut a, 0)
+    let before = triple(mut a, table)
+    let begin = a.mul(first, before)
+    value = a.fma(alpha, value, begin)
+    let delta = k(mut a, 0)
+    for j in 0..terms.len() / 2 {
+        let ((x, p), (y, q)) = (terms[2 * j], terms[2 * j + 1])
+        let v = triple(mut a, table[start + 3 * j..])
+        let pq = a.mul(p, q)
+        let pqv = a.mul(pq, v)
+        let xq = a.mul(x, q)
+        let rest = a.sub(pqv, xq)
+        let yp = a.mul(y, p)
+        let rest = a.sub(rest, yp)
+        let check = a.mul(enable, rest)
+        value = a.fma(alpha, value, check)
+        delta = a.add(delta, v)
+    }
+    let next = triple(mut a, table[64..])
+    let step = a.sub(next, before)
+    let active = a.mul(enable, delta)
+    let step = a.sub(step, active)
+    a.fma(alpha, value, step)
+}
+
+/// Numerators and denominators of the first bus: the sixteen ports, and the carries of a node.
+fn main_terms<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, f: [V], m: [V], beta: V, address: V, gamma: V,
+) -> [(V, V); 24] {
+    let zero = k(mut a, 0)
+    let one = k(mut a, 1)
+    let normal = a.sub(one, f[NODE])
+    let out = [(zero, zero); 24]
+    for i in 0..24u64 {
+        let value = m[i].clone()
+        if i < 8 {
+            let packed = binary(mut a, m[8 * i..8 * i + 8])
+            let other = a.sub(packed, m[i])
+            value = a.fma(f[BITS], other, value)
+        }
+        if i == 8 || i == 9 {
+            let other = a.sub(m[32 + i], m[i])
+            value = a.fma(f[SUB], other, value)
+        }
+        if i == 8 {
+            let word = binary(mut a, m[..64])
+            let other = a.sub(word, m[i])
+            value = a.fma(f[CANON], other, value)
+        }
+        if i < 16 {
+            let other = a.sub(m[36 + i], m[i])
+            value = a.fma(f[P2 + 2], other, value)
+        }
+        let carry = a.sub(m[24 + i], m[i])
+        value = a.fma(f[NODE], carry, value)
+        let (num, addr) = (f[NODE], zero)
+        if i < 16 {
+            num = a.add(num, f[16 + i])
+            addr = a.mul(normal, f[i])
+        }
+        if i == 0 {
+            let other = a.sub(f[32], m[0])
+            value = a.fma(f[RANGE], other, value)
+            let uses = a.mul(f[RANGE], m[0])
+            num = a.sub(num, uses)
+        }
+        let pole = a.fma(address, addr, gamma)
+        out[i] = (num, a.fma(beta, value, pole))
+    }
+    out
+}
+
+/// Bits are bits. A node over the base field occupies three chunks, of which only 16 bits in the final chunk are real. The
+/// other eight bits and carries are zero.
+fn check_bits<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, alpha: V, f: [V], m: [V], one: V,
+) -> V {
+    let value = k(mut a, 0)
+    let bits = a.add(f[BITS], f[NODE])
+    for i in 0..64u64 {
+        let x = a.mul(if i < 24 { bits } else { f[BITS] }, m[i])
+        let y = a.sub(m[i], one)
+        let check = a.mul(x, y)
+        value = a.fma(alpha, value, check)
+    }
+    for i in 16..24u64 {
+        for j in 0..2u64 {
+            let last = a.mul(f[NODE], f[END])
+            let short = a.mul(last, f[34])
+            let rest = if j == 0 { m[i] } else {
+                let bias = k(mut a, BIAS)
+                a.sub(m[24 + i], bias)
+            }
+            let check = a.mul(short, rest)
+            value = a.fma(alpha, value, check)
+        }
+    }
+    value
+}
+
+/// The instructions whose residuals have a range of powers of `alpha` of their own, in this order.
+const CHIPS: [u64; 11] = [FIXED, PARITY, THETA, ROTATE, CHI, SUB, CANON, PACK, ADD, ROUTE, PUBLIC]
+
+/// Residuals of the instructions without lookups. Their selectors are disjoint from each other, but some share a row with the
+/// checks of bits.
+fn chips<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, alpha: V, f: [V], m: [V], l: [V], public: [V; 9],
+) -> V {
+    let zero = k(mut a, 0)
+    let one = k(mut a, 1)
+    let result = check_bits(mut a, alpha, f, m, one)
+    let total = zero
+    for op in CHIPS {
+        if a.absent(f[op]) { continue }
+        let value = k(mut a, 0)
+        match op {
+            FIXED => for i in 0..8u64 {
+                let c = a.sub(m[i], f[32 + i])
+                value = a.fma(alpha, value, c)
+            }
+            PARITY => for i in 0..8u64 {
+                let x = m[i].clone()
+                for j in 1..5u64 { x = xor(mut a, x, m[8 * j + i]) }
+                let c = a.sub(x, m[40 + i])
+                value = a.fma(alpha, value, c)
+            }
+            THETA => for i in 0..8u64 {
+                let x = xor(mut a, m[i], m[8 + i])
+                let x = xor(mut a, x, if i == 0 { m[31] } else { m[15 + i] })
+                let c = a.sub(x, m[32 + i])
+                value = a.fma(alpha, value, c)
+            }
+            ROTATE => for j in 0..2u64 {
+                for i in 0..8u64 {
+                    let terms = [(zero, zero); 8]
+                    for r in 0..8u64 { terms[r] = (f[32 + r], m[24 * j + (i + 16 - r) % 16]) }
+                    let v = a.dot(terms, zero)
+                    if j == 0 { v = a.mul(v, f[8 + i]) }
+                    let c = a.sub(v, m[24 * j + 16 + i])
+                    value = a.fma(alpha, value, c)
+                }
+            }
+            CHI => for j in 0..2u64 {
+                for i in 0..8u64 {
+                    let at = 32 * j + i
+                    let not = a.sub(one, m[at + 8])
+                    let masked = a.mul(not, m[at + 16])
+                    let x = xor(mut a, m[at], masked)
+                    if j == 0 { x = xor(mut a, x, f[32 + i]) }
+                    let c = a.sub(x, m[at + 24])
+                    value = a.fma(alpha, value, c)
+                }
+            }
+            SUB => value = subtraction(mut a, alpha, m, one, value)
+            CANON => value = canonical(mut a, alpha, f, m, l, one, value)
+            PACK => for j in 0..2u64 {
+                let terms = [(zero, zero); 6]
+                for i in 0..6u64 { terms[i] = (m[7 * j + i], k(mut a, 1u64 << (8 * i))) }
+                let v = a.dot(terms, zero)
+                let c = a.sub(v, m[7 * j + 6])
+                value = a.fma(alpha, value, c)
+            }
+            ADD => for i in 0..4u64 {
+                let x = a.add(m[i], m[4 + i])
+                let c = a.sub(x, m[8 + i])
+                value = a.fma(alpha, value, c)
+            }
+            ROUTE => value = route(mut a, alpha, f, m, one, value)
+            _ => {
+                let terms = [(zero, zero); 8]
+                for i in 0..8u64 { terms[i] = (m[7 - i], k(mut a, 1u64 << (8 * i))) }
+                let v = a.dot(terms, zero)
+                let lanes = [(zero, zero); 4]
+                for i in 0..4u64 { lanes[i] = (f[32 + i], public[5 + i]) }
+                let lane = a.dot(lanes, zero)
+                let c = a.sub(v, lane)
+                value = a.fma(alpha, value, c)
+            }
+        }
+        total = a.fma(f[op], value, total)
+    }
+    let scale = pow2(mut a, alpha, 7)
+    a.fma(scale, total, result)
+}
+
+/// A byte of a difference, with the borrow in and out.
+fn subtraction<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, alpha: V, m: [V], one: V, sum: V,
+) -> V {
+    let (borrow, value) = (m[24].clone(), sum.clone())
+    let other = a.sub(one, borrow)
+    let bit = a.mul(borrow, other)
+    value = a.fma(alpha, value, bit)
+    for i in 0..8u64 {
+        let diff = a.sub(m[i], m[8 + i])
+        let diff = a.sub(diff, borrow)
+        borrow = m[25 + i].clone()
+        let two = k(mut a, 2)
+        let carry = a.mul(two, borrow)
+        let x = a.add(diff, carry)
+        let c = a.sub(x, m[16 + i])
+        value = a.fma(alpha, value, c)
+    }
+    let c = a.sub(m[24], m[40])
+    value = a.fma(alpha, value, c)
+    let c = a.sub(m[32], m[41])
+    a.fma(alpha, value, c)
+}
+
+/// A word below the modulus, and for a draw also not the last one. A nonce leaves seventeen zeros.
+fn canonical<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, alpha: V, f: [V], m: [V], l: [V], one: V, sum: V,
+) -> V {
+    let lo = binary(mut a, m[..32])
+    let high = binary(mut a, m[32..64])
+    let top = k(mut a, 0xffff_ffff)
+    let gap = a.sub(top, high)
+    let inverse = a.mul(gap, l[60])
+    let full = a.sub(one, inverse)
+    let rest = a.sub(one, lo)
+    let strict = a.mul(f[32], rest)
+    let low = a.add(lo, strict)
+    let c = a.mul(full, low)
+    let value = a.fma(alpha, sum, c)
+    for i in 0..17u64 {
+        let c = a.mul(f[WORK], m[i])
+        value = a.fma(alpha, value, c)
+    }
+    value
+}
+
+/// One level of a Merkle path, whose direction is a bit of a byte of the index.
+fn route<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, alpha: V, f: [V], m: [V], one: V, sum: V,
+) -> V {
+    let value = sum.clone()
+    for i in 16..24u64 {
+        let less = a.sub(m[i], one)
+        let c = a.mul(m[i], less)
+        value = a.fma(alpha, value, c)
+    }
+    let byte = binary(mut a, m[16..24])
+    let c = a.sub(byte, m[12])
+    value = a.fma(alpha, value, c)
+    let zero = k(mut a, 0)
+    let terms = [(zero, zero); 8]
+    for i in 0..8u64 { terms[i] = (m[16 + i], f[32 + i]) }
+    let direction = a.dot(terms, zero)
+    for i in 0..4u64 {
+        let other = a.sub(m[4 + i], m[i])
+        let part = a.mul(direction, other)
+        let x = a.add(m[i], part)
+        let c = a.sub(x, m[8 + i])
+        value = a.fma(alpha, value, c)
+    }
+    value
+}
+
+/// The value at `z` of eight bits, each less `bias`.
+@inline(always)
+fn piece<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, bits: [V], z: V, bias: V, zero: V) -> V {
+    let acc = zero.clone()
+    for i in 0..8u64 {
+        let b = a.sub(bits[7 - i], bias)
+        acc = a.fma(acc, z, b)
+    }
+    acc
+}
+
+/// What a row adds to the evaluation of its cell and to that of the cell's carries at `(z, w)`. A row holds one limb of a
+/// source or a chunk of 24 bits of a node. Each piece of eight bits has its own scale, also where a chunk straddles a limb.
+fn parts<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, f: [V], m: [V], z: V, w: V) -> (V, V) {
+    let zero = k(mut a, 0)
+    let one = k(mut a, 1)
+    let z8 = pow2(mut a, z, 3)
+    let zp = [one; 8]
+    for i in 1..8u64 { zp[i] = a.mul(zp[i - 1], z8) }
+    let yp = [one, w, a.mul(w, w)]
+    let (word, carry) = (zero, zero)
+    for j in 0..3u64 {
+        let terms = [(zero, zero); 8]
+        for c in 0..8u64 {
+            let i = 3 * c + j
+            terms[c] = (f[32 + c], a.mul(zp[i % 8], yp[i / 8]))
+        }
+        let chunk = a.dot(terms, zero)
+        let scale = a.mul(chunk, f[NODE])
+        if j == 0 {
+            let limb = a.dot([(f[32], yp[0]), (f[33], yp[1]), (f[34], yp[2])], zero)
+            let source = a.mul(f[SOURCE], limb)
+            scale = a.add(scale, source)
+        }
+        let x = piece(mut a, m[8 * j..], z, zero, zero)
+        word = a.fma(scale, x, word)
+        let bias = k(mut a, BIAS)
+        let y = piece(mut a, m[24 + 8 * j..], z, bias, zero)
+        let node = a.mul(f[NODE], scale)
+        carry = a.fma(node, y, carry)
+    }
+    let rest = zero
+    for i in 0..56u64 { rest = a.fma(rest, z, m[63 - i]) }
+    let limb = a.dot([(f[32], yp[0]), (f[33], yp[1]), (f[34], yp[2])], zero)
+    let source = a.mul(f[SOURCE], limb)
+    let shifted = a.mul(source, z8)
+    let tail = a.mul(shifted, rest)
+    (a.add(word, tail), carry)
+}
+
+/// Running evaluations of a cell after this row, and the weight of its node.
+@derive(Copy)
+struct Node<V> { output: V, carry: V, weight: V }
+
+@inline(always)
+fn pole<V: std.Copy, L: std.Storable, A: rvm.Arith<V, L>>(mut a: A, bus: rvm.late.Lookup<V>, id: V, v: V) -> V {
+    let place = a.fma(bus.powers[192], id, bus.gamma)
+    a.fma(bus.powers[1], v, place)
+}
+
+/// Numerators and denominators of the second bus: twelve ports of the wires, the value of a cell and its weight.
+fn late_terms<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, f: [V], l: [V], node: Node<V>, bus: rvm.late.Lookup<V>,
+) -> [(V, V); 14] {
+    let out = [(node.output, node.output); 14]
+    for i in 0..12u64 {
+        let zero = k(mut a, 0)
+        let uses = a.mul(f[WIRE], f[16 + i])
+        let num = a.sub(zero, uses)
+        let v = triple(mut a, l[15 + 3 * i..])
+        out[i] = (num, pole(mut a, bus, f[i], v))
+    }
+    let num = a.mul(f[END], f[13])
+    out[12] = (num, pole(mut a, bus, f[12], node.output))
+    let num = a.mul(f[END], f[14])
+    let weight = k(mut a, WEIGHT)
+    let id = a.add(f[12], weight)
+    out[13] = (num, pole(mut a, bus, id, node.weight))
+    out
+}
+
+/// The batched relation of the nodes: weights, running evaluations, wires, and the sum against the quotient.
+fn arithmetic<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, alpha: V, f: [V], l: [V], node: Node<V>, rho: V, quotient: V,
+) -> V {
+    let zero = k(mut a, 0)
+    let one = k(mut a, 1)
+    let value = k(mut a, 0)
+    let weight = node.weight
+    let less = a.sub(weight, one)
+    let c = a.mul(f[FIRST], less)
+    value = a.fma(alpha, value, c)
+    let last = a.mul(f[END], f[NODE])
+    let step = a.sub(rho, one)
+    let step = a.mul(last, step)
+    let step = a.mul(step, weight)
+    let advance = a.add(weight, step)
+    let next = triple(mut a, l[70..])
+    let c = a.sub(advance, next)
+    let c = a.mul(f[ADVANCE], c)
+    value = a.fma(alpha, value, c)
+    for (col, sum) in [(9u64, node.output), (12, node.carry)] {
+        let here = triple(mut a, l[col..])
+        let c = a.mul(f[START], here)
+        value = a.fma(alpha, value, c)
+        let inside = a.add(f[SOURCE], f[NODE])
+        let inside = a.sub(inside, f[END])
+        let next = triple(mut a, l[64 + col..])
+        let c = a.sub(next, sum)
+        let c = a.mul(inside, c)
+        value = a.fma(alpha, value, c)
+    }
+    let delta = zero
+    for i in 0..4u64 {
+        let at = 15 + 9 * i
+        let x = triple(mut a, l[at..])
+        let y = triple(mut a, l[at + 3..])
+        let scale = triple(mut a, l[at + 6..])
+        let equal = a.mul(f[WIRE], f[36 + i])
+        let c = a.sub(x, y)
+        let c = a.mul(equal, c)
+        value = a.fma(alpha, value, c)
+        // A wire without a right factor has one there.
+        let used = a.mul(f[WIRE], f[32 + i])
+        let alone = a.sub(one, f[17 + 3 * i])
+        let used = a.mul(used, alone)
+        let c = a.sub(y, one)
+        let c = a.mul(used, c)
+        value = a.fma(alpha, value, c)
+        let term = a.mul(f[32 + i], scale)
+        let term = a.mul(term, x)
+        let term = a.mul(term, y)
+        delta = a.add(delta, term)
+    }
+    let sum = triple(mut a, l[3..])
+    let two = k(mut a, 2)
+    let twice = a.mul(two, node.carry)
+    let out = a.add(node.output, twice)
+    let wires = a.mul(f[WIRE], delta)
+    let last = a.mul(f[END], f[NODE])
+    let last = a.mul(last, weight)
+    let last = a.mul(last, out)
+    let contribution = a.sub(wires, last)
+    let c = a.mul(f[FIRST], sum)
+    value = a.fma(alpha, value, c)
+    let next = triple(mut a, l[67..])
+    let step = a.sub(next, sum)
+    let step = a.sub(step, contribution)
+    let start = a.mul(f[FIRST], quotient)
+    let c = a.add(step, start)
+    a.fma(alpha, value, c)
+}
+
+/// The batched polynomial of one row. `row` holds the openings of fixed, main, late-1 and late-2.
+fn binary_verifier<V: std.Copy + std.Storable, L: std.Storable, A: rvm.Arith<V, L>>(
+    mut a: A, row: [V], r: rvm.late.Relation<V>,
+) -> V {
+    let n = rvm.late.OPENINGS
+    let (f, m, l, t) = (row[..n], row[n..2 * n], row[2 * n..3 * n], row[3 * n..])
+    let perm = rvm.permutation_rows(mut a, m, [f[P2], f[P2 + 1], f[P2 + 2]], r.alpha)
+    let (alpha, early) = (r.alpha, r.point.early.bus)
+    let terms = main_terms(mut a, f, m, early.powers[1], early.powers[192], early.gamma)
+    let one = k(mut a, 1)
+    let enable = a.sub(one, f[WIRE])
+    let first = bus(mut a, alpha, terms, l, 15, enable, f[FIRST])
+    let (output, carry) = parts(mut a, f, m, r.point.z, r.point.w)
+    let before = triple(mut a, l[9..])
+    let output = a.add(output, before)
+    let before = triple(mut a, l[12..])
+    let carry = a.add(carry, before)
+    let node = Node { output, carry, weight: triple(mut a, l[6..]) }
+    let terms = late_terms(mut a, f, l, node, r.bus)
+    let one = k(mut a, 1)
+    let second = bus(mut a, alpha, terms, t, 3, one, f[FIRST])
+    let relation = arithmetic(mut a, alpha, f, l, node, r.point.early.rho, r.point.quotient)
+    let total = chips(mut a, alpha, f, m, l, r.public)
+    let stride = pow2(mut a, alpha, 7)
+    for v in [relation, second, first, perm] { total = a.fma(stride, total, v) }
+    total
+}

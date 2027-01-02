@@ -12,21 +12,21 @@ Rust crates are unchanged, and every package here has to produce the same bytes.
 | `merkle` | `core/merkle` | 1,557 | 1,289 |
 | `leanvm_verifier` | `adapters/leanvm-verifier` | 9,150 | 8,255 |
 | `leanpcs` | `core/leanpcs` | 1,124 | 941 |
-| `gkr_keccak` | `core/gkr-keccak` | 9,964 | 8,841 |
+| `gkr_keccak` | `core/gkr-keccak` | 9,964 | 8,844 |
 | `whir` | `core/whir` | 4,999 | 3,983 |
 | `beep` | `core/beep` | 3,066 | 2,561 |
 | `membership` | `adapters/membership` | 3,080 | 2,596 |
-| `rvm` | `core/rvm`, without its four bridges | 12,473 | 9,946 |
+| `rvm` | `core/rvm`, without its Lean exporters | 20,947 | 16,754 |
 | `chacha` | shared by two crates | | 138 |
 | `sdk`, `sdk_examples` | `sdk/starkryoshka-sdk` | 538 | 636 |
-| total | | 51,664 | 44,322 |
+| total | | 60,138 | 51,133 |
 
-Lines include tests and comments. Part of the difference is x86-64 and AArch64 intrinsics, which Blood replaces
-with `std.simd` and `std.u64.clmul`. `chacha` is the generator of the masks. `gkr_keccak` and `membership` share it, where
-Rust uses `rand_chacha`. `rvm` is the recursive machine with its provers, its recursion programs, the late protocol, the
-registry and the fixed n19 core. The modules `leanpcs`, `gkr_keccak`, `leanvm` and `aggregate` of `core/rvm` (11,181 lines) are
-not ported yet. Of the 538 lines of the Rust SDK, 60 are the crate itself and the rest its
-tests and examples.
+Lines include tests and comments. Part of the difference is x86-64 and AArch64 intrinsics, which Blood replaces with
+`std.simd` and `std.u64.clmul`. `chacha` is the generator of the masks. `gkr_keccak` and `membership` share it, where
+Rust uses `rand_chacha`. `rvm` is the recursive machine with its provers, its recursion programs, the late protocol,
+the registry and the fixed n19 core. Its child namespaces `rvm.leanvm`, `rvm.leanpcs` and `rvm.gkr_keccak` turn a
+client's proof into a proof of that machine, and `rvm.aggregate` combines two or four of them (6,785 lines, 8,474
+in Rust). Of the 538 lines of the Rust SDK, 60 are the crate itself and the rest its tests and examples.
 
 ## Commands
 
@@ -34,19 +34,22 @@ Run these from this directory, with `~/.blood/bin` on `PATH`.
 
 ```sh
 blood check && blood lint
-blood test --release            # everything
-blood test --skip-tag slow      # without optimization, except a proof about 2^23 words that then takes minutes
-interop/check.sh 7 8            # needs cargo: live comparison with Rust, for the given seeds
+blood test --release            # everything, 427 tests in about nine minutes
+blood test -k 'NAME'            # without optimization, for a few tests only: all of them did not finish in 28 minutes
+interop/check.sh 7 8            # needs cargo: live comparison with Rust, for the given seeds; one seed takes 43 minutes
 blood build interop.main --lto thin -o /tmp/interop && /tmp/interop bench [NAME]
 /tmp/interop client [NAME]      # client proofs: leanPCS, the Keccak GKR and leanSPHINCS
 /tmp/interop cores [NAME]       # WHIR, BEEP and the membership proof
 /tmp/interop rvm [NAME]         # the recursive machine; run it in this directory, as it reads the fixtures of the crate
+/tmp/interop bridges [NAME]     # the bridges and the aggregates, also in this directory
 blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && /tmp/example
 ```
 
 `interop` has the same commands in both languages (`interop/rust` is a standalone crate):
 
-- `vectors` prints 528 deterministic results of all packages.
+- `vectors` prints 587 deterministic results of all packages. Among them are the program digest, layout and key of every
+  bridge, of its leaf programs, of both aggregates and of their shrink programs, compiled in both languages and compared with
+  the registered constants.
 - `prove SEED` prints Merkle openings, grinding nonces and openings of binary tables. `verify` checks such records
   from standard input, and checks that about 6,300 tampered copies of them are rejected.
 - `guest SEED` prints what needs the 2^23 words of the leanVM guest: every cell of four aggregate witnesses, the
@@ -54,7 +57,8 @@ blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && 
   points from the seed. `verify` takes its records too.
 - `client-proofs SEED` prints 30 proofs: single and paired openings of leanPCS, memberships, and a transfer, a chain of
   64 hashes and a leanSPHINCS:160-v1 signature, each direct and indexed, in all three suites. `verify` takes them and
-  rejects 5,413 tampered copies. `digests` shortens such records from standard input.
+  rejects 5,413 tampered copies. It also prints every cell of 20 recorded verifications, for memberships of seven depths and
+  three indexed circuits at both Poseidon2 rates. `digests` shortens such records from standard input.
 - `core-proofs PART SEED` prints openings of `whir` (15: single, dual, private, with a pinned frontier, direct, with a
   terminal prefix, and with univariate terms, in both suites) and of `beep` (6: both row widths, with coefficients or
   folded to the end, and the recursive profile), or proofs of `membership` (4, in all three suites) with every cell of
@@ -62,13 +66,18 @@ blood build sdk_examples.pq_signature_verify.main --lto thin -o /tmp/example && 
 - `core-proofs rvm SEED` prints 10 proofs of the recursive machine: both kinds of small machines, a recursion step, the
   dedicated counter, four late tables and their bridge, and the production chain of adapter (n22), shrink (n20), core
   shrink (n19) and fixed n19 core. `verify` takes them and rejects 1,652 tampered copies.
-- `bench [NAME]`, `client [NAME]`, `cores [NAME]` and `rvm [NAME]` time the same work under the same names. A `$` in a name stands for
-  its end.
+- `core-proofs bridges SEED` prints the chains of fresh client proofs: leanVM, leanPCS at rate 1/16 and an indexed Keccak
+  circuit at rate 1/4, each as first proof (n25), bridge (n22) and normalized shrink (n20). An aggregate of two and one of
+  four of them follow, each with its shrink (n20) and fixed n19 core. `verify` takes the 15 records and rejects 2,304 tampered
+  copies. The remaining lines are openings of the recorded tables and keys of five other circuits.
+- `bench [NAME]`, `client [NAME]`, `cores [NAME]`, `rvm [NAME]` and `bridges [NAME]` time the same work under the same names. A `$` in
+  a name stands for its end.
 - `trap KIND` (Blood only) reads a value that the witness recorder tags. It has to exit with 101.
 
 `interop/fixtures` holds Rust's output, so `blood test interop` compares bytes without cargo. `check.sh` repeats it
 live, adds `guest`, and lets each side verify what the other one proved. Of the client and core proofs, which are large,
-the fixtures have only digests.
+the fixtures have only digests. The bridges take four minutes in each language, too long for `blood test`. There, the tests
+verify and tamper the proofs that the Rust crates have checked in, and reproduce the fixed core of each chain.
 
 A client proof has fresh masks, so two of them never agree. `interop/rust` therefore replaces the randomness of the
 operating system (`RUSTFLAGS='--cfg getrandom_backend="custom"'`, see `interop/rust/src/entropy.rs`), and Blood provides
@@ -468,6 +477,72 @@ What to read from them:
   n20 proof needs 14% more memory on twelve threads.
 - All verifiers are serial. Blood's take 9 to 29% less time.
 
+### Bridges and aggregates
+
+The same machine, builds and method. The n25 provers ran once on one thread and twice on twelve. Everything starts from the
+proofs in `core/l1-verifier/fixtures`.
+
+- A client's proof becomes one of the recursive machine in two steps. The first proof (n25, four late tables) states that the
+  recorded verification of the client's proof holds. `record` runs that verifier and keeps its graph, and `tables` turns the graph
+  into columns. The bridge (n22) verifies the first proof.
+- leanVM's client is an aggregate proof with its guest opening, that of leanPCS a membership of 2^18 rows, and that of the
+  Keccak GKR a path of depth 32.
+- An aggregate (n22) verifies two or four normalized proofs (n20). `witness` is the compiled and filled circuit.
+- `prove` at n25 does not include the commitment to the fixed columns, which is made once for each program.
+
+| Bridges and aggregates, ms | 1 thread: Blood | Rust | Rust / Blood | 12 threads: Blood | Rust | Rust / Blood |
+|---|---|---|---|---|---|---|
+| leanVM: record the verification | 93.0 | 107 | 1.15 | 95.6 | 109 | 1.14 |
+| leanVM: fill the n25 tables | 83.8 | 80.1 | 0.96 | 76.3 | 76.8 | 1.01 |
+| leanVM: prove n25 | 139,438 | 171,209 | 1.23 | 17,759 | 24,333 | 1.37 |
+| leanVM: bridge witness, n22 | 28.1 | 38.2 | 1.36 | 17.4 | 22.8 | 1.31 |
+| leanPCS, rate 1/16: record the verification | 83.2 | 99.5 | 1.20 | 85.1 | 102 | 1.19 |
+| leanPCS, rate 1/16: fill the n25 tables | 79.2 | 78.4 | 0.99 | 72.5 | 73.7 | 1.02 |
+| leanPCS, rate 1/16: prove n25 | 140,055 | 165,004 | 1.18 | 18,418 | 24,089 | 1.31 |
+| leanPCS, rate 1/16: bridge witness, n22 | 28.1 | 37.8 | 1.35 | 19.5 | 23.9 | 1.22 |
+| Keccak GKR, depth 32: record the verification | 96.5 | 109 | 1.13 | 98.5 | 111 | 1.13 |
+| Keccak GKR, depth 32: fill the n25 tables | 45.6 | 40.2 | 0.88 | 37.0 | 34.6 | 0.94 |
+| Keccak GKR, depth 32: prove n25 | 136,165 | 158,056 | 1.16 | 17,947 | 22,975 | 1.28 |
+| Keccak GKR, depth 32: bridge witness, n22 | 28.0 | 37.7 | 1.35 | 18.2 | 22.6 | 1.24 |
+| leanVM: prove the bridge, n22 | 15,205 | 17,677 | 1.16 | 1,877 | 2,535 | 1.35 |
+| aggregate of 2, n22: witness | 11.7 | 14.0 | 1.20 | 6.28 | 9.64 | 1.54 |
+| aggregate of 2, n22: prove | 26,900 | 30,308 | 1.13 | 3,351 | 4,453 | 1.33 |
+| aggregate of 4, n22: witness | 19.5 | 27.6 | 1.41 | 10.2 | 18.8 | 1.84 |
+| aggregate of 4, n22: prove | 45,780 | 50,968 | 1.11 | 5,684 | 7,546 | 1.33 |
+
+| Verifier | Blood, ms | Rust, ms | Rust / Blood | Proof, bytes |
+|---|---|---|---|---|
+| leanVM: first proof, n25 | 5.07 | 5.65 | 1.11 | 621,812 |
+| leanVM: bridge, n22 | 1.66 | 1.82 | 1.09 | 202,152 |
+| leanPCS, rate 1/16: first proof, n25 | 5.24 | 5.53 | 1.06 | 619,412 |
+| leanPCS, rate 1/16: bridge, n22 | 1.74 | 1.80 | 1.03 | 201,288 |
+| Keccak GKR, depth 32: first proof, n25 | 5.14 | 5.57 | 1.08 | 618,836 |
+| Keccak GKR, depth 32: bridge, n22 | 1.75 | 1.92 | 1.10 | 203,304 |
+| aggregate of 2, n22 | 1.76 | 1.98 | 1.13 | 203,784 |
+| aggregate of 4, n22 | 1.76 | 2.09 | 1.18 | 203,976 |
+
+| Peak memory, MB | 1 thread: Blood | Rust | 12 threads: Blood | Rust |
+|---|---|---|---|---|
+| leanVM: prove n25 | 2,106 | 2,045 | 2,253 | 2,242 |
+| leanPCS, rate 1/16: prove n25 | 2,163 | 1,976 | 2,261 | 2,243 |
+| Keccak GKR, depth 32: prove n25 | 2,033 | 1,869 | 2,257 | 2,233 |
+| leanVM: prove the bridge, n22 | 793 | 806 | 831 | 830 |
+| aggregate of 2, n22: prove | 727 | 735 | 764 | 761 |
+| aggregate of 4, n22: prove | 730 | 736 | 764 | 763 |
+
+What to read from them:
+
+- The first proof is nearly all of the cost of a bridge: 18 s on twelve threads, against 2 s for the bridge proper. On one thread
+  Blood takes 14 to 19% less time for it, and 22 to 27% less on twelve.
+- The n25 rows on twelve threads vary. A second round right after other work took 7 to 28% longer, with ratios from 1.20 to 1.27. The
+  table has the better run of each language.
+- An aggregate has the size of a bridge but takes 1.8 times as long with two children and 3 times with four. Its schedule asks for
+  24, 22, 22 and 22 bits of work instead of 18 each. The search for these nonces, which are the same in both languages, makes up the
+  difference, and it depends on the proof.
+- The witness of an aggregate takes 16 to 29% less time on one thread and 35 to 46% less on twelve.
+- Blood is behind when it fills the tables of the Keccak GKR: 46 instead of 40 ms on one thread and 37 instead of 35 ms on twelve. On
+  one thread the n25 provers need 3 to 9% more memory.
+
 ## What is not ported
 
 - The test of membership with a table of 2^28 words, which Rust ignores by default too, and the example of `beep`, whose
@@ -491,6 +566,12 @@ What to read from them:
 - In `rvm`: the log of builder events for the Lean export and the three ignored tools that write fixtures or print sizes.
   The separate field arithmetic of the prover, whose shortcuts for base factors are part of `Native`. The generic scalar of
   the fixed machine, which only the symbolic GPU prover needs. The thread that unmaps a large registration in the background.
+- In `rvm.aggregate`: `tests/lean_air.rs`, `tests/lean_certificate.rs` and `tests/lean_export.rs` (2,707 lines), with the test
+  `lean_export_in_sync`. They write the Lean 4 files of `formal/rvm` from the relations and programs of the Rust crate, and
+  compare those files with the checked-in ones. They take no part in proving or verifying. The Lean proofs are thus tied to Rust's
+  programs. They hold for Blood's as far as `vectors` shows that both are the same.
+- Two tools among the tests of `rvm.leanpcs` that Rust ignores by default: `real_membership_client`, which writes a new client
+  proof, and `full_membership_n25`, which needs the membership table of 2^28 words.
 - The Rust crate checks the public part of a fixed core in `core/l1-verifier`, which is not ported. `interop.rvm.core_holds`
   has that native check in Blood, with every private message replayed.
 - The re-exports of the Rust SDK, which Blood does not have. `sdk` fixes the type arguments of each suite, and circuits
@@ -575,6 +656,25 @@ Language:
 - State in a `std.sync.Mutex` cannot hold slices, and nothing borrowed leaves `with`. A test device moves its rows out,
   works without the lock, and moves them back (`rvm/accelerator_tests.blood`).
 
+- A layer cannot be generic. `rvm.leanvm.Execution` is therefore one type with an `enum App` for its programs, and not generic over
+  them.
+- In a child namespace, a bare name of a package wins: in `rvm.leanvm`, `leanpcs.X` is the package. In the parent `rvm` the same
+  words mean the child. `rvm.leanpcs.X` always works. A function may have the name of its namespace, but a test
+  and a function of a namespace cannot share a name.
+- A service that is not shareable cannot be used in a parallel closure. A free function that contains the whole `provide` can be
+  called there.
+- Closures that capture cannot be stored in a `let`. `std.sys.Host` can be provided only in the body of `main` or of a test. A `mut`
+  method needs a named receiver, not the result of a call.
+- `try f()` takes a call without `?` and gives a `Result`. A `catch` after a `match` does not see calls in its arms. A callback that
+  may fail is simplest as `() -> Result<T, E>`, called with `{ try f() }`.
+- `[a, b]` without a type is a fixed array. Write `let x: Vec<u64> = [a, b]`. Nested literals in a `for` need a typed first element.
+  Names inside an array literal move, so a `str` in it twice needs `.clone()`.
+- `let (x, y) = (e.w, b.zero)` moves out of `e`. With a type such as `: (view T, U)` it borrows. A `view T` becomes owned with
+  `.to_owned()`, not with `.clone()`.
+- `.NAME` works for the variants of an enum but not for constants of a struct. `fail .X` needs exactly one error type in the row.
+- A `str` has no `.bytes()`. Use `std.bytes.of_str(s)`. A hole in a string takes one expression. `Vec.pop` raises and `try_pop` gives
+  an `Option`. There is no `std.drop`: give a value its own function to end its life early.
+
 Performance:
 
 - **Build with `--lto thin`.** The compiler splits a program into shards, and even `@inline(always)` is ignored
@@ -602,6 +702,14 @@ Tools:
 - `blood map --sig 'std.Vec.*'` lists signatures of the standard library.
 - A path that only a device takes needs a test device, even when no device exists. The one of `rvm` found a condition that
   the port had lost, which spoilt device proofs of four tables with few rows.
+- **The order of evaluation in a verifier is part of every program that is recorded from it.** The recorder numbers expressions as
+  they appear, so two equal sums in another order give another program digest and another key. The port had this wrong in two
+  places of `gkr_keccak`. The golden client of `rvm` showed only the first, since the other one depends on the depth and
+  vanishes at 32. `client-proofs` therefore compares the whole recording for every shape of circuit.
+- `blood test TARGET` picks every test that reaches the target. Exact names of tests pick only those.
+- Tests read fixtures such as `../core/l1-verifier/fixtures`. To try changes on a copy of this directory, link `core`, `adapters`,
+  `contracts` and `formal` beside it and run the unchanged copy first. Without them every test that reads a fixture fails, which
+  looks as if each change had been caught.
 - A mistake that prover and verifier share passes every roundtrip. The transcript of the SHAKE chain took its
   challenges from the wrong bytes, and only a vector from upstream showed it.
 - `blood-lint.json` allows `large_copy_struct`. Vector bundles such as `WidePair` have to be `Copy` to stay in registers.

@@ -2,7 +2,7 @@
 namespace interop
 
 priv fn usage() needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
-    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | client [NAME] | cores [NAME] | rvm [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership|rvm SEED | digests | verify | trap KIND\n")?
+    std.sys.Stdio.write_err_bytes("usage: interop bench [NAME] | client [NAME] | cores [NAME] | rvm [NAME] | bridges [NAME] | vectors | prove SEED | guest SEED | client-proofs SEED | core-proofs whir|beep|membership|rvm|bridges SEED | digests | verify | trap KIND\n")?
     std.sys.Process.exit(2)
 }
 
@@ -34,6 +34,7 @@ pub fn main() fails {
             ("client", _) => provide { leanvm_verifier.Trace.Off } { interop.client_bench.run()? }
             ("cores", _) => provide { leanvm_verifier.Trace.Off } { interop.core_bench.run()? }
             ("rvm", _) => interop.rvm_bench.run()?
+            ("bridges", _) => interop.bridge_bench.run()?
             ("vectors", .None) => std.sys.Stdio.write_out(interop.vectors.all()?)?
             ("prove", .Some(seed)) => std.sys.Stdio.write_out(interop.exchange.prove(std.text.parse_u64(seed)?)?)?
             ("guest", .Some(seed)) => std.sys.Stdio.write_out(interop.leanvm.prove_guest(std.text.parse_u64(seed)?)?)?
@@ -41,7 +42,7 @@ pub fn main() fails {
                 std.sys.Stdio.write_out(interop.client.prove(std.text.parse_u64(seed)?, interop.client.Circuits.load()?)?)?
             }
             ("core-proofs", .Some(package)) => {
-                if !std.slice.any(["whir", "beep", "membership", "rvm"], { p => p == package }) { usage()? }
+                if !std.slice.any(["whir", "beep", "membership", "rvm", "bridges"], { p => p == package }) { usage()? }
                 std.sys.Stdio.write_out(interop.cores.prove(package, std.text.parse_u64(std.sys.Env.arg(2) ?? "")?)?)?
             }
             ("digests", .None) => std.sys.Stdio.write_out(interop.client.digests(std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?))?

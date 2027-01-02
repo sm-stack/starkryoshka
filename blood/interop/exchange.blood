@@ -197,6 +197,8 @@ priv fn holds(kind: str, f: [Vec<u8>], guest: interop.leanvm.Guest, circuits: in
             interop.client.holds(kind, f, circuits)
         } else if kind.starts_with("rvm") {
             interop.rvm.holds(kind, f)
+        } else if kind.starts_with("bridge") {
+            interop.bridges.holds(kind, f)
         } else { interop.cores.holds(kind, f) }
     }
     checked ?? false

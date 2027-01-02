@@ -374,7 +374,7 @@ priv fn recursive_opening(mut out: str, mut rng: interop.vectors.Rng) needs {
     interop.exchange.record(mut out, "beep.recursive", [statement, raw, reduced(statement, raw) ?? []])
 }
 
-priv fn secret(mut rng: interop.vectors.Rng, depth: u64) -> membership.Secret {
+fn secret(mut rng: interop.vectors.Rng, depth: u64) -> membership.Secret {
     let out = membership.Secret { x: [0; 32], siblings: [], directions: 0 }
     filled(mut rng, mut out.x)
     for _ in 0..depth {
@@ -386,7 +386,7 @@ priv fn secret(mut rng: interop.vectors.Rng, depth: u64) -> membership.Secret {
     out
 }
 
-priv fn statement(mut rng: interop.vectors.Rng, secret: membership.Secret) -> membership.Statement {
+fn statement(mut rng: interop.vectors.Rng, secret: membership.Secret) -> membership.Statement {
     let address: [u8; 20] = [0; 20]
     filled(mut rng, mut address)
     secret.statement_for(membership.key_of(address))
@@ -448,10 +448,13 @@ priv fn membership_holds<
     provide { leanvm_verifier.Trace.Off } { .Some((try membership.verify<H, S, A, R>(vk, s, proof)).is_ok()) }
 }
 
-/// Proofs of every kind of one package, `whir`, `beep`, `membership` or `rvm`.
+/// Proofs of every kind of one package, `whir`, `beep`, `membership` or `rvm`, or of the `bridges`.
 pub fn prove(package: str, seed: u64) -> str needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Env, transcript.Grinder, leanvm_verifier.Accelerator, leanvm_verifier.NonceFinder,
-} fails { whir.Error, beep.Error, transcript.TranscriptError, membership.Error, leanvm_verifier.VerifierError, rvm.RvmError } {
+} fails {
+    whir.Error, beep.Error, transcript.TranscriptError, membership.Error, leanvm_verifier.VerifierError, rvm.RvmError,
+    gkr_keccak.ProverError, gkr_keccak.BuildError, std.sys.IoError, std.Malformed,
+} {
     let (out, rng, masks) = ("", interop.vectors.Rng { state: seed ^ 0x636f_7265_73 }, std.sync.Shared.new_atomic(seed))
     defer masks.release_atomic()
     provide {
@@ -461,6 +464,7 @@ pub fn prove(package: str, seed: u64) -> str needs {
             "whir" => prove_whir(mut out, mut rng)?
             "beep" => prove_beep(mut out, mut rng)?
             "rvm" => interop.rvm.proofs(mut out, mut rng)?
+            "bridges" => interop.bridges.proofs(mut out, mut rng)?
             _ => prove_membership(mut out, mut rng)?
         }
     }

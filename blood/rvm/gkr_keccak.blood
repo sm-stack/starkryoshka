@@ -1,0 +1,73 @@
+/// The verifier of the Keccak GKR on the AIR that leanVM and leanPCS share. One program verifies the direct membership
+/// proof. Each indexed circuit has a program of its own.
+namespace rvm.gkr_keccak
+
+/// First proof size of a wrap. Each size is a distinct shape with its own program keys. Later stages keep their sizes.
+@derive(Copy, Eq, Show)
+pub enum BlueprintSchedule {
+    /// 524,288 rows.
+    N25
+    /// 1,048,576 rows, for clients that exceed [[N25]].
+    N26
+}
+
+/// Every size, smallest first.
+pub const BlueprintSchedule.ALL: [BlueprintSchedule; 2] = [.N25, .N26]
+
+/// Parameters of the first proof.
+pub fn BlueprintSchedule.schedule(s: BlueprintSchedule) -> whir.WhirParams { if s == .N25 { whir.DUAL_N25 } else { whir.DUAL_N26 } }
+
+/// Table height.
+pub fn BlueprintSchedule.height(s: BlueprintSchedule) -> u64 { rvm.leanvm.height_of(s.schedule()) }
+
+/// Smallest size that holds the rows.
+pub fn BlueprintSchedule.for_rows(rows: u64) -> Option<BlueprintSchedule> {
+    for s in BlueprintSchedule.ALL { if rows <= s.height() { return .Some(s) } }
+    .None
+}
+
+/// Lowercase label of the stage.
+pub fn BlueprintSchedule.name(s: BlueprintSchedule) -> str { if s == .N25 { "n25" } else { "n26" } }
+
+/// The AIR for the GKR-Keccak relations.
+@derive(Copy, Eq, Show)
+pub struct GkrKeccakMembership { pub rate: rvm.leanpcs.RateProfile, pub size: BlueprintSchedule }
+
+impl rvm.late.Air for GkrKeccakMembership {
+    fn zkvm_id(m: GkrKeccakMembership) -> statement.ZkVmId { .LeanVm }
+    fn schedule(m: GkrKeccakMembership) -> whir.WhirParams { m.size.schedule() }
+    // The tags of n25 are older than n26 and stay fixed, since every key binds them.
+    fn shape(m: GkrKeccakMembership) -> Vec<u8> {
+        let (size, rate) = (if m.size == .N25 { "" } else { "n26/" }, if m.rate == .Rate16 { "r16f5" } else { "r4f5" })
+        std.bytes.of_str("LeanPcs/v2/gkr-keccak/${size}p2/$rate/work17/no-retries/24x4")
+    }
+    fn evaluate(m: GkrKeccakMembership, row: [field.Ef], r: rvm.late.Relation<field.Ef>) -> field.Ef {
+        rvm.leanvm.evaluate_row(row, r)
+    }
+    fn evaluate_cell(
+        m: GkrKeccakMembership, mut c: rvm.Circuit, row: [rvm.Var], r: rvm.late.Relation<rvm.Var>,
+    ) -> rvm.Var { rvm.leanvm.binary_verifier(mut c, row, r) }
+}
+
+/// A client's membership proof with its statement.
+pub struct Client { pub public: gkr_keccak.Statement, pub proof: gkr_keccak.Proof<transcript.poseidon2.Digest> }
+
+/// A Keccak-256 client of depth 32: two digests, the commitment, counted scalars, then the opening. Rejects truncated
+/// streams and noncanonical roots.
+pub fn Client.decode(bytes: [u8]) -> Client fails { rvm.RvmError } {
+    if bytes.len() < 100 { fail .Encoding }
+    let words: [[u8; 32]; 3] = [[0; 32]; 3]
+    for i in 0..96u64 { words[i / 32][i % 32] = bytes[i] }
+    let end = 100 + 24 * std.bytes.load_u32_le(bytes, 96).to_u64()
+    if bytes.len() < end { fail .Encoding }
+    let .Some(root) = transcript.poseidon2.Digest.decode(words[2]) else { fail .Encoding }
+    let (stream, at): (Vec<leanvm_verifier.E>, u64) = ([], 100)
+    while at < end {
+        stream.push(leanpcs.element_of_bytes(bytes[at..at + 24]))
+        at += 24
+    }
+    Client {
+        public: gkr_keccak.Statement { root: words[0], nullifier: words[1], depth: 32, mode: .Keccak256 },
+        proof: gkr_keccak.Proof { root, stream: move stream, opening: bytes[end..].to_vec() },
+    }
+}

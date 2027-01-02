@@ -26,7 +26,7 @@ starkryoshka-sdk = { path = "../../../sdk/starkryoshka-sdk" }
 starkryoshka-merkle = { path = "../../../core/merkle", features = ["prover"] }
 starkryoshka-whir = { path = "../../../core/whir", features = ["prover"] }
 starkryoshka-beep = { path = "../../../core/beep", features = ["prover"] }
-starkryoshka-rvm = { path = "../../../core/rvm", features = ["prover", "test-vectors"] }
+starkryoshka-rvm = { path = "../../../core/rvm", features = ["prover", "test-vectors", "gkr-keccak"] }
 # Checks everything about the fixed core proof.
 starkryoshka-l1-verifier = { path = "../../../core/l1-verifier", features = ["prover"] }
 starkryoshka-membership = { path = "../../../adapters/membership", features = ["shake", "prover"] }

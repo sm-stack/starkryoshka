@@ -10,7 +10,9 @@ use starkryoshka_adapter_common::{PublicInputs, ZkVmId};
 use starkryoshka_beep::recursive;
 use starkryoshka_field::Fp;
 use starkryoshka_rvm::{
-    Key, Policy, fixed,
+    Key, Policy,
+    air::Air,
+    fixed,
     layout::Layout,
     proof::{
         lanes,
@@ -22,7 +24,7 @@ use starkryoshka_rvm::{
 use starkryoshka_transcript::poseidon2;
 use std::hint::black_box;
 
-const MS: u64 = 1_000_000;
+pub const MS: u64 = 1_000_000;
 
 fn selected(prefix: &str) -> bool {
     ["witness", "prove", "verify", "bytes", "prefix"]
@@ -58,7 +60,13 @@ fn adapter() -> (Key, PublicInputs, Trace) {
     sample(&mut 1, 16, |_| Policy::BRIDGE_N22)
 }
 
-fn prover(prefix: &str, runs: u32, key: &Key, public: PublicInputs, trace: &Trace) {
+pub fn prover<M: Air>(
+    prefix: &str,
+    runs: u32,
+    key: &Key<M>,
+    public: PublicInputs,
+    trace: &Trace<M>,
+) {
     let name = |what: &str| format!("{prefix}_{what}");
     time(
         &name("prove"),
@@ -103,7 +111,7 @@ fn wrapped(prefix: &str, runs: u32, policy: Policy, inner: fn() -> Wrapped) {
     prover(prefix, runs, &key, public, &trace);
 }
 
-fn read_digest(bytes: &[u8; 32]) -> poseidon2::Digest {
+pub fn read_digest(bytes: &[u8; 32]) -> poseidon2::Digest {
     poseidon2::decode(bytes).unwrap()
 }
 
